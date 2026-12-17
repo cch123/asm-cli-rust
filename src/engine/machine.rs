@@ -1,9 +1,9 @@
-use ansi_term::Colour::{Blue, Purple, Yellow};
 use keystone::{AsmResult, Error};
+use nu_ansi_term::Color::{Blue, Purple, Yellow};
 use std::collections::HashMap;
-use unicorn_engine::unicorn_const::uc_error;
-use unicorn_engine::unicorn_const::SECOND_SCALE;
 use unicorn_engine::Unicorn;
+use unicorn_engine::unicorn_const::SECOND_SCALE;
+use unicorn_engine::unicorn_const::uc_error;
 
 use super::cpu;
 
@@ -245,5 +245,52 @@ impl<'a> Machine<'a> {
                 _ => unreachable!(),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unicorn_engine::RegisterX86;
+    use unicorn_engine::unicorn_const::Prot;
+
+    #[test]
+    fn test_x64_execution() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.set_sp(0x01300000).expect("set sp");
+        m.set_fp(0x10000000).expect("set fp");
+        m.emu.mem_map(0, 0x20000000, Prot::ALL).expect("mem map");
+
+        for insn in ["mov rax, 1", "add rax, 2", "push rax", "pop rbx"] {
+            let encoded = m.asm(insn.to_string(), 0).expect("assemble");
+            m.write_instruction(encoded.bytes);
+        }
+
+        assert_eq!(m.emu.reg_read(RegisterX86::RAX), Ok(3));
+        assert_eq!(m.emu.reg_read(RegisterX86::RBX), Ok(3));
+    }
+
+    #[test]
+    fn test_x32_execution() {
+        let mut m = Machine::new_from_arch("x32").expect("init x32");
+        m.set_sp(0x01300000).expect("set sp");
+        m.set_fp(0x10000000).expect("set fp");
+        m.emu.mem_map(0, 0x20000000, Prot::ALL).expect("mem map");
+
+        for insn in ["mov eax, 1", "add eax, 2", "push eax", "pop ebx"] {
+            let encoded = m.asm(insn.to_string(), 0).expect("assemble");
+            m.write_instruction(encoded.bytes);
+        }
+
+        assert_eq!(m.emu.reg_read(RegisterX86::EAX), Ok(3));
+        assert_eq!(m.emu.reg_read(RegisterX86::EBX), Ok(3));
+    }
+
+    #[test]
+    fn test_unsupported_arch() {
+        assert!(matches!(
+            Machine::new_from_arch("arm64"),
+            Err(MachineError::Unsupported)
+        ));
     }
 }

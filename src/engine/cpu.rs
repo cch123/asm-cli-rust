@@ -1,7 +1,7 @@
-use std::{collections::HashMap, convert::TryFrom};
+use std::collections::HashMap;
 
 use maplit::hashmap;
-use unicorn_engine::{unicorn_const, RegisterX86, Unicorn};
+use unicorn_engine::{RegisterX86, Unicorn, unicorn_const};
 
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
