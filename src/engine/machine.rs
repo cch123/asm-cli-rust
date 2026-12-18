@@ -736,6 +736,29 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn test_default_intel_decimal_radix() {
+        let m = Machine::new_from_arch("x64").expect("init x64");
+        assert_eq!(
+            m.asm("mov ecx, -11".to_string(), 0).unwrap().bytes,
+            vec![0xb9, 0xf5, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(
+            m.asm("mov r8d, 13".to_string(), 0).unwrap().bytes,
+            vec![0x41, 0xb8, 0x0d, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            m.asm("mov qword ptr [rsp+32], rax".to_string(), 0)
+                .unwrap()
+                .bytes,
+            vec![0x48, 0x89, 0x44, 0x24, 0x20]
+        );
+        assert_eq!(
+            m.asm("mov eax, 0x10".to_string(), 0).unwrap().bytes,
+            vec![0xb8, 0x10, 0x00, 0x00, 0x00]
+        );
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     #[test]
     fn test_native_win_x64_basic_and_teb_and_exports() {
