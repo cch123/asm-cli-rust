@@ -84,6 +84,7 @@ pub enum DirectiveOutcome {
     },
 }
 
+#[derive(Clone, Debug)]
 pub struct StaticManager {
     layout: StaticLayout,
     active_section: SectionKind,
@@ -129,6 +130,23 @@ impl StaticManager {
 
     pub fn symbols(&self) -> &[StaticSymbol] {
         &self.symbols
+    }
+
+    pub fn data_used(&self) -> usize {
+        self.data_cursor
+    }
+
+    pub fn bss_used(&self) -> usize {
+        self.bss_cursor
+    }
+
+    pub fn lookup_symbol_u64(&self, name: &str) -> Option<u64> {
+        self.symbol_index
+            .get(name)
+            .map(|&idx| match self.symbols[idx].kind {
+                StaticSymbolKind::SectionData { address, .. } => address,
+                StaticSymbolKind::Constant(v) => v as u64,
+            })
     }
 
     pub fn define_text_label(&mut self, name: String, address: u64, size: usize) {

@@ -109,6 +109,7 @@ pub struct StackRow {
     pub has_sp: bool,
     pub has_bp: bool,
     pub words: Vec<StackWord>,
+    pub annotations: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -159,6 +160,19 @@ pub enum StartBlockResult {
     },
 }
 
+#[derive(Clone, Debug)]
+pub struct MachineSnapshot {
+    regs: Vec<(String, u64)>,
+    stack_addr: u64,
+    stack_bytes: Vec<u8>,
+    data_bytes: Vec<u8>,
+    bss_bytes: Vec<u8>,
+    text_cursor: usize,
+    statics: StaticManager,
+}
+
+const MAX_UNDO_SNAPSHOTS: usize = 32;
+
 pub struct Machine<'a> {
     pub register_map: HashMap<&'a str, i32>,
     pub assembler: keystone::Keystone,
@@ -173,6 +187,10 @@ pub struct Machine<'a> {
     pub fp: i32, // stack frame
     pub sp_name: &'static str,
     pub fp_name: &'static str,
+    arch_name: String,
+    undo_stack: Vec<MachineSnapshot>,
+    unicorn_init: Option<(u64, u64, u64, u64, Prot)>,
+    keystone_syntax: Option<String>,
 }
 
 impl<'a> Machine<'a> {
@@ -260,6 +278,7 @@ impl<'a> Machine<'a> {
             }
         };
 
+        let arch_name = Self::get_arch_name(arch, mode)?.to_string();
         Ok(Self {
             engine,
             assembler,
@@ -276,6 +295,10 @@ impl<'a> Machine<'a> {
             fp: arch_meta.fp_reg(),
             sp_name,
             fp_name,
+            arch_name,
+            undo_stack: Vec::new(),
+            unicorn_init: None,
+            keystone_syntax: None,
         })
     }
 
@@ -350,6 +373,60 @@ impl<'a> Machine<'a> {
         }
     }
 
+    pub fn configure_unicorn(
+        &mut self,
+        sp: u64,
+        fp: u64,
+        mem_begin: u64,
+        mem_size: u64,
+        prot: Prot,
+    ) -> Result<(), MachineError> {
+        self.set_sp(sp)?;
+        self.set_fp(fp)?;
+        self.mem_map(mem_begin, mem_size, prot)?;
+        self.unicorn_init = Some((sp, fp, mem_begin, mem_size, prot));
+        Ok(())
+    }
+
+    pub fn set_syntax_by_name(&mut self, name: &str) -> Result<(), MachineError> {
+        let lower = name.to_ascii_lowercase();
+        let val = match lower.as_str() {
+            "intel" => {
+                self.keystone_syntax = None;
+                return Ok(());
+            }
+            "att" => keystone::OptionValue::SYNTAX_ATT,
+            "gas" => keystone::OptionValue::SYNTAX_GAS,
+            "masm" => keystone::OptionValue::SYNTAX_MASM,
+            "nasm" => keystone::OptionValue::SYNTAX_NASM,
+            _ => return Err(MachineError::Unsupported),
+        };
+        self.assembler
+            .option(keystone::OptionType::SYNTAX, val)
+            .map_err(MachineError::Keystone)?;
+        self.keystone_syntax = Some(lower);
+        Ok(())
+    }
+
+    pub fn reg_write_by_name(&mut self, reg_name: &str, value: u64) -> Result<(), MachineError> {
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let &uc_reg = self
+                    .register_map
+                    .get(reg_name)
+                    .ok_or(MachineError::Unsupported)?;
+                emu.reg_write(uc_reg, value).map_err(MachineError::Unicorn)
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => native
+                .reg_write(reg_name, value)
+                .map_err(MachineError::Native),
+        }
+    }
+
     pub fn read_mem(&self, address: u64, size: usize) -> Result<Vec<u8>, MachineError> {
         match &self.engine {
             ExecutionEngine::Unicorn(emu) => emu
@@ -363,6 +440,305 @@ impl<'a> Machine<'a> {
                 native.read_mem(address, size).map_err(MachineError::Native)
             }
         }
+    }
+
+    pub fn write_mem(&mut self, address: u64, data: &[u8]) -> Result<(), MachineError> {
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                emu.mem_write(address, data).map_err(MachineError::Unicorn)
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => native
+                .write_mem(address, data)
+                .map_err(MachineError::Native),
+        }
+    }
+
+    pub fn push_undo_snapshot(&mut self) {
+        let mut regs = Vec::new();
+        for &name in &self.sorted_reg_names {
+            if matches!(name, "end" | "fs" | "gs" | "cs" | "ss" | "ds" | "es") {
+                continue;
+            }
+            if let Ok(val) = self.reg_read_by_name(name) {
+                regs.push((name.to_string(), val));
+            }
+        }
+
+        let (stack_addr, stack_bytes) = if let Ok(sp) = self.reg_read_by_name(self.sp_name) {
+            let aligned_sp = sp & !0xFu64;
+            let addr = aligned_sp.saturating_sub(256);
+            match self.read_mem(addr, 512) {
+                Ok(bytes) => (addr, bytes),
+                Err(_) => (0, Vec::new()),
+            }
+        } else {
+            (0, Vec::new())
+        };
+
+        let layout = self.statics.layout();
+        let data_used = self.statics.data_used();
+        let data_bytes = if data_used > 0 {
+            self.read_mem(layout.data_base, data_used)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let bss_used = self.statics.bss_used();
+        let bss_bytes = if bss_used > 0 {
+            self.read_mem(layout.bss_base, bss_used).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(MachineSnapshot {
+            regs,
+            stack_addr,
+            stack_bytes,
+            data_bytes,
+            bss_bytes,
+            text_cursor: self.text_cursor,
+            statics: self.statics.clone(),
+        });
+    }
+
+    pub fn undo(&mut self) -> Result<usize, String> {
+        let Some(snap) = self.undo_stack.pop() else {
+            return Err("nothing to undo".to_string());
+        };
+        for (name, val) in snap.regs {
+            self.reg_write_by_name(&name, val)
+                .map_err(|e| format!("failed to restore {}: {:?}", name, e))?;
+        }
+        if !snap.stack_bytes.is_empty() {
+            let _ = self.write_mem(snap.stack_addr, &snap.stack_bytes);
+        }
+        let layout = self.statics.layout();
+        if !snap.data_bytes.is_empty() {
+            self.write_mem(layout.data_base, &snap.data_bytes)
+                .map_err(|e| format!("failed to restore .data: {:?}", e))?;
+        }
+        if !snap.bss_bytes.is_empty() {
+            self.write_mem(layout.bss_base, &snap.bss_bytes)
+                .map_err(|e| format!("failed to restore .bss: {:?}", e))?;
+        }
+        self.text_cursor = snap.text_cursor;
+        self.statics = snap.statics;
+        Ok(self.undo_stack.len())
+    }
+
+    pub fn reset(&mut self) -> Result<(), MachineError> {
+        let mut fresh = Self::new_from_arch_with_backend(&self.arch_name, self.backend())?;
+        if let Some((sp, fp, begin, size, prot)) = self.unicorn_init {
+            fresh.configure_unicorn(sp, fp, begin, size, prot)?;
+        }
+        if let Some(ref name) = self.keystone_syntax {
+            fresh.set_syntax_by_name(name)?;
+        }
+        *self = fresh;
+        Ok(())
+    }
+
+    pub fn resolve_expr_u64(&self, token: &str) -> Result<u64, String> {
+        let t = token.trim();
+        if t.is_empty() {
+            return Err("empty expression".to_string());
+        }
+        let lower = t.to_ascii_lowercase();
+        if self.register_map.contains_key(lower.as_str()) {
+            return self
+                .reg_read_by_name(&lower)
+                .map_err(|e| format!("failed to read register {}: {:?}", lower, e));
+        }
+        if let Some(val) = self.statics.lookup_symbol_u64(t) {
+            return Ok(val);
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        if let Some(sym) = self.exports().iter().find(|s| s.name == t) {
+            return Ok(sym.target_addr);
+        }
+        let clean = t.replace('_', "");
+        let lower_clean = clean.to_ascii_lowercase();
+        if let Some(hex) = lower_clean.strip_prefix("0x") {
+            return u64::from_str_radix(hex, 16)
+                .map_err(|_| format!("invalid hex value '{}'", token));
+        }
+        if let Ok(v) = clean.parse::<i64>() {
+            return Ok(v as u64);
+        }
+        if let Ok(v) = clean.parse::<u64>() {
+            return Ok(v);
+        }
+        Err(format!("unknown symbol or invalid address '{}'", token))
+    }
+
+    pub fn annotate_address(&self, addr: u64) -> Option<String> {
+        if addr == 0 {
+            return None;
+        }
+        for sym in self.statics.symbols() {
+            if let StaticSymbolKind::SectionData { address, size, .. } = sym.kind {
+                if addr == address {
+                    return Some(sym.name.clone());
+                }
+                if addr > address && addr < address + size as u64 {
+                    return Some(format!("{}+0x{:x}", sym.name, addr - address));
+                }
+            }
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        {
+            let exports = self.exports();
+            if !exports.is_empty() {
+                if let Some(sym) = exports.iter().find(|s| s.trampoline_addr == addr) {
+                    return Some(format!("stub!{}", sym.name));
+                }
+                let mut best: Option<(&ExportedSymbol, u64)> = None;
+                for sym in exports {
+                    if sym.target_addr <= addr {
+                        let off = addr - sym.target_addr;
+                        if off <= 0x4000 && best.is_none_or(|(_, b)| off < b) {
+                            best = Some((sym, off));
+                        }
+                    }
+                }
+                if let Some((sym, off)) = best {
+                    let dll = sym.dll.trim_end_matches(".dll");
+                    if off == 0 {
+                        return Some(format!("{}!{}", dll, sym.name));
+                    }
+                    return Some(format!("{}!{}+0x{:x}", dll, sym.name, off));
+                }
+            }
+        }
+        let text_base = self.text_base();
+        let text_size = if self.backend() == Backend::Unicorn {
+            UNICORN_TEXT_SIZE as u64
+        } else {
+            0x10000
+        };
+        if addr >= text_base && addr < text_base + text_size {
+            return Some(format!("[.text+0x{:x}]", addr - text_base));
+        }
+        let layout = self.statics.layout();
+        for (label, base, size) in [
+            (
+                SectionKind::Rodata.label(),
+                layout.rodata_base,
+                layout.rodata_size as u64,
+            ),
+            (".data", layout.data_base, layout.data_size as u64),
+            (".bss", layout.bss_base, layout.bss_size as u64),
+        ] {
+            if addr >= base && addr < base + size {
+                return Some(format!("[{}+0x{:x}]", label, addr - base));
+            }
+        }
+        if let Ok(sp) = self.reg_read_by_name(self.sp_name) {
+            let diff = addr.abs_diff(sp);
+            if diff <= 0x2000 {
+                return Some("[stack]".to_string());
+            }
+        }
+        None
+    }
+
+    pub fn format_mem_dump(&self, addr: u64, len: usize) -> Result<Vec<String>, String> {
+        let len = len.clamp(1, 1024);
+        let data = self
+            .read_mem(addr, len)
+            .map_err(|e| format!("failed to read memory at 0x{:016x}: {:?}", addr, e))?;
+        let mut lines = Vec::new();
+        let header_ann = self
+            .annotate_address(addr)
+            .map(|a| format!("  ; {}", a))
+            .unwrap_or_default();
+        lines.push(format!(
+            "mem @ 0x{:016x} ({} bytes){}",
+            addr, len, header_ann
+        ));
+        for (row_idx, chunk) in data.chunks(16).enumerate() {
+            let row_addr = addr + (row_idx * 16) as u64;
+            let mut hex_part = String::with_capacity(48);
+            let mut ascii_part = String::with_capacity(16);
+            for i in 0..16 {
+                if let Some(&b) = chunk.get(i) {
+                    hex_part.push_str(&format!("{:02x} ", b));
+                    let ch = if b.is_ascii_graphic() || b == b' ' {
+                        b as char
+                    } else {
+                        '.'
+                    };
+                    ascii_part.push(ch);
+                } else {
+                    hex_part.push_str("   ");
+                }
+            }
+            lines.push(format!(
+                "0x{:016x}: {} |{}|",
+                row_addr, hex_part, ascii_part
+            ));
+        }
+        Ok(lines)
+    }
+
+    pub fn format_disasm(&self, addr: u64, count: usize) -> Result<Vec<String>, String> {
+        let count = count.clamp(1, 64);
+        let max_bytes = (count * 15).min(1024);
+        let mut data = None;
+        for try_size in [max_bytes, 256, 64, 16] {
+            let sz = try_size.min(max_bytes);
+            if let Ok(buf) = self.read_mem(addr, sz) {
+                data = Some(buf);
+                break;
+            }
+        }
+        let Some(bytes) = data else {
+            return Err(format!("failed to read memory at 0x{:016x}", addr));
+        };
+        let bitness = (self.byte_size * 8) as u32;
+        let mut decoder = Decoder::with_ip(bitness, &bytes, addr, DecoderOptions::NONE);
+        let mut formatter = IntelFormatter::new();
+        let mut lines = Vec::new();
+        for _ in 0..count {
+            if !decoder.can_decode() {
+                break;
+            }
+            let instr = decoder.decode();
+            let ip = instr.ip();
+            let start = (ip - addr) as usize;
+            let end = (start + instr.len()).min(bytes.len());
+            let hex_bytes = hex::encode(&bytes[start..end]);
+            let mut text = String::new();
+            formatter.format(&instr, &mut text);
+            let ann = self
+                .annotate_address(ip)
+                .map(|a| format!("  ; {}", a))
+                .unwrap_or_default();
+            lines.push(format!("0x{:016x}  {:<22}  {}{}", ip, hex_bytes, text, ann));
+            if instr.is_invalid() {
+                break;
+            }
+        }
+        Ok(lines)
+    }
+
+    pub fn completion_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.register_map.keys().map(|s| (*s).to_string()).collect();
+        for sym in self.statics.symbols() {
+            out.push(sym.name.clone());
+        }
+        #[cfg(all(windows, target_arch = "x86_64"))]
+        for sym in self.exports() {
+            out.push(sym.name.to_string());
+        }
+        out
     }
 
     #[cfg(all(windows, target_arch = "x86_64"))]
@@ -1136,11 +1512,29 @@ impl<'a> Machine<'a> {
             let mut words = Vec::with_capacity(4);
             let mut has_sp = false;
             let mut has_bp = false;
+            let mut annotations: Vec<String> = Vec::new();
             for offset in 0..4 {
                 let start_pos = idx + offset * self.byte_size;
                 let end_pos = start_pos + self.byte_size;
-                let mut cur = mem_data[start_pos..end_pos].to_vec();
+                let raw = &mem_data[start_pos..end_pos];
+                let mut cur = raw.to_vec();
                 cur.reverse();
+                let word_val = if self.byte_size == 8 {
+                    let mut arr = [0u8; 8];
+                    arr.copy_from_slice(raw);
+                    u64::from_le_bytes(arr)
+                } else {
+                    let mut arr = [0u8; 4];
+                    arr.copy_from_slice(raw);
+                    u64::from(u32::from_le_bytes(arr))
+                };
+                if word_val != 0
+                    && annotations.len() < 2
+                    && let Some(ann) = self.annotate_address(word_val)
+                    && !annotations.contains(&ann)
+                {
+                    annotations.push(ann);
+                }
                 let word_addr = start_address + start_pos as u64;
                 let is_sp = word_addr == cur_sp_val;
                 let is_bp = cur_bp_val == Some(word_addr);
@@ -1157,6 +1551,7 @@ impl<'a> Machine<'a> {
                 has_sp,
                 has_bp,
                 words,
+                annotations,
             });
         }
 
@@ -1797,5 +2192,108 @@ mod tests {
         assert!(names.contains(&"if"));
         assert!(names.contains(&"tf"));
         assert!(names.contains(&"ac"));
+    }
+
+    #[test]
+    fn test_undo_and_reset_unicorn() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        for insn in ["mov rax, 10", "push rax", "add rax, 5"] {
+            m.push_undo_snapshot();
+            let v = m.asm_verified(insn, m.code_address()).expect("assemble");
+            m.execute_instruction(v.bytes).expect("exec");
+        }
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 15);
+        assert_eq!(m.reg_read_by_name("rsp").unwrap(), 0x01300000 - 8);
+
+        assert_eq!(m.undo().unwrap(), 2);
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
+        assert_eq!(m.reg_read_by_name("rsp").unwrap(), 0x01300000 - 8);
+
+        assert_eq!(m.undo().unwrap(), 1);
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 10);
+        assert_eq!(m.reg_read_by_name("rsp").unwrap(), 0x01300000);
+
+        m.reset().expect("reset unicorn");
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 0);
+        assert_eq!(m.reg_read_by_name("rsp").unwrap(), 0x01300000);
+        assert!(m.undo().is_err());
+    }
+
+    #[test]
+    fn test_mem_dump_disasm_reg_and_annotate() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        m.apply_directive("section .rdata").unwrap();
+        let msg_addr = match m.apply_directive(r#"msg db "Hello", 0"#).unwrap() {
+            DirectiveOutcome::AllocatedData { address, .. } => address,
+            other => panic!("unexpected outcome: {:?}", other),
+        };
+        m.apply_directive("section .text").unwrap();
+
+        m.reg_write_by_name("rax", 0x1234).unwrap();
+        assert_eq!(m.resolve_expr_u64("rax").unwrap(), 0x1234);
+        assert_eq!(m.resolve_expr_u64("msg").unwrap(), msg_addr);
+        assert_eq!(m.resolve_expr_u64("0x40").unwrap(), 64);
+        assert_eq!(m.resolve_expr_u64("-1").unwrap(), u64::MAX);
+
+        assert_eq!(m.annotate_address(msg_addr).as_deref(), Some("msg"));
+        assert_eq!(m.annotate_address(msg_addr + 2).as_deref(), Some("msg+0x2"));
+        assert_eq!(m.annotate_address(0x01300000).as_deref(), Some("[stack]"));
+
+        let dump = m.format_mem_dump(msg_addr, 16).unwrap();
+        assert!(dump.len() >= 2);
+        assert!(dump[1].contains("Hello"));
+
+        let enc = m.asm_verified("mov rax, 42", m.code_address()).unwrap();
+        m.write_code_at(0, &enc.bytes).unwrap();
+        let dis = m.format_disasm(m.code_address(), 2).unwrap();
+        assert!(!dis.is_empty());
+        assert!(dis[0].to_ascii_lowercase().contains("mov rax"));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_undo_and_reset() {
+        let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+            .expect("spawn native win64 child");
+
+        m.apply_directive("section .data").unwrap();
+        let val_addr = match m.apply_directive("val dq 100").unwrap() {
+            DirectiveOutcome::AllocatedData { address, .. } => address,
+            other => panic!("unexpected outcome: {:?}", other),
+        };
+        m.apply_directive("section .text").unwrap();
+
+        m.push_undo_snapshot();
+        for insn in [
+            "lea rax, [rel val]",
+            "mov qword ptr [rax], 999",
+            "mov rbx, 55",
+        ] {
+            let enc = m.asm_verified(insn, m.code_address()).unwrap();
+            m.execute_instruction(enc.bytes).unwrap();
+        }
+        assert_eq!(m.reg_read_by_name("rbx").unwrap(), 55);
+        assert_eq!(
+            u64::from_le_bytes(m.read_mem(val_addr, 8).unwrap().try_into().unwrap()),
+            999
+        );
+
+        assert_eq!(m.undo().unwrap(), 0);
+        assert_eq!(m.reg_read_by_name("rbx").unwrap(), 0);
+        assert_eq!(
+            u64::from_le_bytes(m.read_mem(val_addr, 8).unwrap().try_into().unwrap()),
+            100
+        );
+
+        m.reset().expect("reset native win64 child");
+        let enc = m.asm_verified("mov rax, 77", m.code_address()).unwrap();
+        m.execute_instruction(enc.bytes).unwrap();
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 77);
     }
 }

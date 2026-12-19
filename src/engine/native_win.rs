@@ -1013,6 +1013,14 @@ impl NativeWin64 {
         Ok(buf)
     }
 
+    pub fn write_mem(&self, address: u64, data: &[u8]) -> Result<(), String> {
+        if data.is_empty() {
+            Ok(())
+        } else {
+            self.write_remote(address, data)
+        }
+    }
+
     fn setup_exports(&mut self) -> Result<(), String> {
         let iat_base = self.code_base + IAT_OFFSET as u64;
         let trampoline_base = self.code_base + TRAMPOLINE_OFFSET as u64;

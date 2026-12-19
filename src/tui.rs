@@ -20,7 +20,7 @@ use crate::engine::machine::{
     StartExecResult,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
-use crate::engine::native_win::IocpEvent;
+use crate::engine::native_win::{IocpEvent, IocpNotifier};
 use crate::engine::statics::{
     BlockLineAction, DirectiveOutcome, PendingBlock, SectionKind, SectionLineAction, SectionScope,
     parse_stdin_command, starts_multiline_block,
@@ -64,6 +64,9 @@ struct TuiApp {
     section_scope: Option<SectionScope>,
     active_run: Option<RunningExecution>,
     queued_replay: Option<String>,
+    session_lines: Vec<String>,
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    iocp_notifier: Option<Arc<Mutex<IocpNotifier>>>,
     history: Vec<String>,
     history_idx: Option<usize>,
     saved_draft: String,
@@ -106,6 +109,9 @@ impl TuiApp {
             section_scope: None,
             active_run: None,
             queued_replay: None,
+            session_lines: Vec::new(),
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            iocp_notifier: None,
             history: Vec::new(),
             history_idx: None,
             saved_draft: String::new(),
@@ -210,9 +216,13 @@ impl TuiApp {
                 }
             }
             (KeyCode::Tab, _) => {
-                self.input.insert_str(self.cursor, "    ");
-                self.cursor += 4;
-                self.history_idx = None;
+                if self.input[..self.cursor].bytes().all(|b| b == b' ') {
+                    self.input.insert_str(self.cursor, "    ");
+                    self.cursor += 4;
+                    self.history_idx = None;
+                } else {
+                    self.complete_token(machine);
+                }
             }
             (KeyCode::BackTab, _) => {
                 let leading_spaces = self.input.bytes().take_while(|&b| b == b' ').count();
@@ -315,7 +325,94 @@ impl TuiApp {
         }
     }
 
+    fn complete_token(&mut self, machine: &Machine<'_>) {
+        let before = &self.input[..self.cursor];
+        let start = before
+            .rfind(|c: char| c.is_whitespace() || matches!(c, ',' | '[' | ']' | '=' | '+' | '-'))
+            .map(|idx| idx + before[idx..].chars().next().map_or(1, char::len_utf8))
+            .unwrap_or(0);
+        let prefix = &self.input[start..self.cursor];
+        if prefix.is_empty() {
+            self.input.insert_str(self.cursor, "    ");
+            self.cursor += 4;
+            return;
+        }
+        let lower_prefix = prefix.to_ascii_lowercase();
+        const COMMANDS: &[&str] = &[
+            ":exports",
+            ":statics",
+            ":sections",
+            ":stdin",
+            ":mem",
+            ":dis",
+            ":reg",
+            ":undo",
+            ":reset",
+            ":save",
+            ":load",
+            ":clear",
+            ":quit",
+            ":end",
+        ];
+        const MNEMONICS: &[&str] = &[
+            "mov", "movzx", "movsx", "lea", "add", "sub", "mul", "imul", "div", "idiv", "inc",
+            "dec", "and", "or", "xor", "not", "neg", "shl", "shr", "sar", "cmp", "test", "jmp",
+            "je", "jne", "jz", "jnz", "jg", "jge", "jl", "jle", "ja", "jae", "jb", "jbe", "call",
+            "ret", "push", "pop", "nop", "syscall", "int", "section", "db", "dw", "dd", "dq",
+            "resb", "resw", "resd", "resq", "equ", "times",
+        ];
+
+        let mut matches: Vec<String> = Vec::new();
+        for &cmd in COMMANDS {
+            if cmd.starts_with(&lower_prefix) {
+                matches.push(cmd.to_string());
+            }
+        }
+        if !prefix.starts_with(':') {
+            for &m in MNEMONICS {
+                if m.starts_with(&lower_prefix) {
+                    matches.push(m.to_string());
+                }
+            }
+            for cand in machine.completion_candidates() {
+                if cand.to_ascii_lowercase().starts_with(&lower_prefix) {
+                    matches.push(cand);
+                }
+            }
+        }
+        matches.sort();
+        matches.dedup();
+
+        match matches.len() {
+            0 => {}
+            1 => {
+                let replacement = &matches[0];
+                self.input.replace_range(start..self.cursor, replacement);
+                self.cursor = start + replacement.len();
+                self.history_idx = None;
+            }
+            _ => {
+                let lcp = longest_common_prefix(&matches);
+                if lcp.len() > prefix.len() {
+                    self.input.replace_range(start..self.cursor, &lcp);
+                    self.cursor = start + lcp.len();
+                    self.history_idx = None;
+                }
+                let shown: Vec<&str> = matches.iter().take(12).map(String::as_str).collect();
+                let suffix = if matches.len() > 12 { " ..." } else { "" };
+                self.push_log(
+                    LogKind::Info,
+                    format!("[complete] {}{}", shown.join("  "), suffix),
+                );
+            }
+        }
+    }
+
     fn submit_line(&mut self, line: String, machine: &mut Machine<'_>) {
+        self.submit_line_inner(line, machine, true);
+    }
+
+    fn submit_line_inner(&mut self, line: String, machine: &mut Machine<'_>, allow_load: bool) {
         let trimmed = line.trim();
 
         // Strict Python-style indentation continuation mode (`...`).
@@ -415,6 +512,48 @@ impl TuiApp {
                 self.should_quit = true;
                 return;
             }
+            ":undo" => {
+                match machine.undo() {
+                    Ok(left) => {
+                        self.regs = machine.capture_registers();
+                        self.stack = machine.capture_stack(8);
+                        self.push_log(
+                            LogKind::Info,
+                            format!("[undo] restored snapshot ({} left)", left),
+                        );
+                    }
+                    Err(err) => self.push_log(LogKind::Error, format!("undo error: {}", err)),
+                }
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            ":reset" => {
+                match machine.reset() {
+                    Ok(()) => {
+                        #[cfg(all(windows, target_arch = "x86_64"))]
+                        if let (Some(shared), Some(new_notifier)) =
+                            (&self.iocp_notifier, machine.iocp_notifier())
+                            && let Ok(mut guard) = shared.lock()
+                        {
+                            *guard = new_notifier;
+                        }
+                        self.pending_block = None;
+                        self.section_scope = None;
+                        self.active_run = None;
+                        self.queued_replay = None;
+                        self.session_lines.clear();
+                        self.console_lines.clear();
+                        self.regs = machine.capture_registers();
+                        self.stack = machine.capture_stack(8);
+                        self.push_log(LogKind::Info, "[reset] session restarted");
+                    }
+                    Err(e) => self.push_log(LogKind::Error, format!("reset error: {:?}", e)),
+                }
+                return;
+            }
             ":clear" => {
                 self.logs.clear();
                 self.console_lines.clear();
@@ -465,6 +604,162 @@ impl TuiApp {
             _ => {}
         }
 
+        if let Some(rest) = trimmed.strip_prefix(":mem")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.is_empty() {
+                self.push_log(LogKind::Error, "usage: :mem <addr|reg|sym> [len]");
+            } else {
+                match machine.resolve_expr_u64(parts[0]) {
+                    Ok(addr) => {
+                        let len = parts
+                            .get(1)
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .unwrap_or(64);
+                        match machine.format_mem_dump(addr, len) {
+                            Ok(lines) => {
+                                for l in lines {
+                                    self.push_log(LogKind::Info, l);
+                                }
+                            }
+                            Err(err) => self.push_log(LogKind::Error, err),
+                        }
+                    }
+                    Err(err) => self.push_log(LogKind::Error, err),
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(":dis")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            let addr_res = if let Some(target) = parts.first() {
+                machine.resolve_expr_u64(target)
+            } else {
+                let ip_reg = if machine.byte_size == 8 { "rip" } else { "eip" };
+                machine.resolve_expr_u64(ip_reg)
+            };
+            match addr_res {
+                Ok(addr) => {
+                    let count = parts
+                        .get(1)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(8);
+                    match machine.format_disasm(addr, count) {
+                        Ok(lines) => {
+                            for l in lines {
+                                self.push_log(LogKind::Info, l);
+                            }
+                        }
+                        Err(err) => self.push_log(LogKind::Error, err),
+                    }
+                }
+                Err(err) => self.push_log(LogKind::Error, err),
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(":reg")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            match parse_reg_assignment(rest) {
+                Ok((name, val_str)) => match machine.resolve_expr_u64(&val_str) {
+                    Ok(val) => {
+                        machine.push_undo_snapshot();
+                        match machine.reg_write_by_name(&name, val) {
+                            Ok(()) => {
+                                self.regs = machine.capture_registers();
+                                self.stack = machine.capture_stack(8);
+                                self.push_log(
+                                    LogKind::Info,
+                                    format!("[reg] {} = 0x{:x} ({})", name, val, val),
+                                );
+                            }
+                            Err(e) => {
+                                self.push_log(LogKind::Error, format!("reg error: {:?}", e));
+                            }
+                        }
+                    }
+                    Err(err) => self.push_log(LogKind::Error, err),
+                },
+                Err(err) => self.push_log(LogKind::Error, err),
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(":save")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            let path = rest.trim();
+            if path.is_empty() {
+                self.push_log(LogKind::Error, "usage: :save <path>");
+            } else {
+                let content = format!("{}\n", self.session_lines.join("\n"));
+                match std::fs::write(path, content) {
+                    Ok(()) => self.push_log(
+                        LogKind::Info,
+                        format!(
+                            "[save] wrote {} lines to {}",
+                            self.session_lines.len(),
+                            path
+                        ),
+                    ),
+                    Err(e) => self.push_log(LogKind::Error, format!("save error: {}", e)),
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix(":load")
+            && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            if !allow_load {
+                self.push_log(LogKind::Error, "nested :load is not allowed");
+                return;
+            }
+            let path = rest.trim();
+            if path.is_empty() {
+                self.push_log(LogKind::Error, "usage: :load <path>");
+            } else {
+                match std::fs::read_to_string(path) {
+                    Ok(content) => {
+                        self.push_log(LogKind::Info, format!("[load] running {}", path));
+                        for file_line in content.lines() {
+                            self.submit_line_inner(file_line.to_string(), machine, false);
+                            if self.should_quit {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) => self.push_log(LogKind::Error, format!("load error: {}", e)),
+                }
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         // Start strict Python-style indented block when a `.text` line ends with `:` or `\`.
         if machine.statics.active_section() == SectionKind::Text && starts_multiline_block(trimmed)
         {
@@ -479,6 +774,7 @@ impl TuiApp {
         match machine.apply_directive(trimmed) {
             Ok(DirectiveOutcome::NotDirective) => {}
             Ok(DirectiveOutcome::SectionChanged(sec)) => {
+                self.session_lines.push(line.trim_end().to_string());
                 self.push_log(
                     LogKind::Info,
                     format!("[section] active section -> {}", sec.label()),
@@ -494,6 +790,7 @@ impl TuiApp {
                 return;
             }
             Ok(DirectiveOutcome::DefinedConst { name, value }) => {
+                self.session_lines.push(line.trim_end().to_string());
                 self.push_log(
                     LogKind::Info,
                     format!("[equ] {} = {} (0x{:x})", name, value, value as u64),
@@ -510,6 +807,7 @@ impl TuiApp {
                 address,
                 bytes,
             }) => {
+                self.session_lines.push(line.trim_end().to_string());
                 let sym = name.as_deref().unwrap_or("<anon>");
                 self.push_log(
                     LogKind::Info,
@@ -533,6 +831,7 @@ impl TuiApp {
                 address,
                 size,
             }) => {
+                self.session_lines.push(line.trim_end().to_string());
                 let sym = name.as_deref().unwrap_or("<anon>");
                 self.push_log(
                     LogKind::Info,
@@ -591,6 +890,8 @@ impl TuiApp {
                 if let Some(w) = verified.warning {
                     self.push_log(LogKind::Error, format!("decode warning: {}", w));
                 }
+                machine.push_undo_snapshot();
+                self.session_lines.push(trimmed.to_string());
                 match machine.start_execute_instruction(verified.bytes) {
                     StartExecResult::Immediate(res) => {
                         if let Err(err) = res {
@@ -674,6 +975,7 @@ impl TuiApp {
     }
 
     fn finish_block(&mut self, lines: Vec<String>, machine: &mut Machine<'_>) {
+        machine.push_undo_snapshot();
         match machine.start_text_block(&lines) {
             Ok(StartBlockResult::DefinedFunction {
                 name,
@@ -681,6 +983,8 @@ impl TuiApp {
                 bytes_len,
                 hex,
             }) => {
+                self.session_lines.extend(lines.iter().cloned());
+                self.session_lines.push(String::new());
                 self.push_log(
                     LogKind::Info,
                     format!(
@@ -695,6 +999,8 @@ impl TuiApp {
                 hex,
                 exec_error,
             }) => {
+                self.session_lines.extend(lines.iter().cloned());
+                self.session_lines.push(String::new());
                 if let Some(name) = label {
                     self.push_log(
                         LogKind::Info,
@@ -882,6 +1188,12 @@ impl TuiApp {
                     };
                     spans.push(Span::styled(format!("{} ", word.hex), style));
                 }
+                if !row.annotations.is_empty() {
+                    spans.push(Span::styled(
+                        format!("; {}", row.annotations.join(", ")),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                }
                 stack_lines.push(Line::from(spans));
             }
         }
@@ -989,9 +1301,9 @@ impl TuiApp {
         } else if self.section_scope.is_some() {
             " Tab/Shift-Tab: indent | Empty Enter, dedent, or Esc: return to .text "
         } else if cfg!(all(windows, target_arch = "x86_64")) {
-            " Enter: run | :stdin <txt> | :exports | :statics | :clear | Ctrl-C/:q: quit "
+            " Enter: run | Tab: complete | :mem :dis :reg :undo :reset :save :load :exports | :q "
         } else {
-            " Enter: run | :stdin <txt> | :statics | :clear | Ctrl-C/:q: quit "
+            " Enter: run | Tab: complete | :mem :dis :reg :undo :reset :save :load :statics | :q "
         };
         let active_sec = machine.statics.active_section();
         let prompt_prefix = if is_running {
@@ -1055,6 +1367,9 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
     // Windows Native Proactor mode: zero-polling IOCP event loop (GetQueuedCompletionStatus(INFINITE)).
     #[cfg(all(windows, target_arch = "x86_64"))]
     if let Some(notifier) = machine.iocp_notifier() {
+        let shared_notifier = Arc::new(Mutex::new(notifier));
+        app.iocp_notifier = Some(Arc::clone(&shared_notifier));
+        let tx_notifier = Arc::clone(&shared_notifier);
         let input_queue: Arc<Mutex<VecDeque<KeyEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
         let tx_queue = Arc::clone(&input_queue);
         let _input_thread = thread::Builder::new()
@@ -1065,7 +1380,9 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
                         if let Ok(mut q) = tx_queue.lock() {
                             q.push_back(key);
                         }
-                        notifier.notify();
+                        if let Ok(n) = tx_notifier.lock() {
+                            n.notify();
+                        }
                     }
                 }
             });
@@ -1126,6 +1443,43 @@ pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()
             }
         }
     })
+}
+
+fn parse_reg_assignment(rest: &str) -> Result<(String, String), String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("usage: :reg <name>=<val>".to_string());
+    }
+    if let Some((k, v)) = trimmed.split_once('=') {
+        let name = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if name.is_empty() || val.is_empty() {
+            return Err("usage: :reg <name>=<val>".to_string());
+        }
+        return Ok((name, val));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        return Ok((parts[0].to_ascii_lowercase(), parts[1].to_string()));
+    }
+    Err("usage: :reg <name>=<val>".to_string())
+}
+
+fn longest_common_prefix(items: &[String]) -> String {
+    let Some(first) = items.first() else {
+        return String::new();
+    };
+    let mut len = first.len();
+    for item in &items[1..] {
+        len = first
+            .chars()
+            .zip(item.chars())
+            .take_while(|(a, b)| a.eq_ignore_ascii_case(b))
+            .map(|(a, _)| a.len_utf8())
+            .sum::<usize>()
+            .min(len);
+    }
+    first[..len].to_string()
 }
 
 fn prev_char_boundary(s: &str, idx: usize) -> usize {

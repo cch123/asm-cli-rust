@@ -6,7 +6,6 @@ use crate::engine::statics::{
     parse_stdin_command, starts_multiline_block,
 };
 use clap::Parser;
-use keystone::{OptionType, OptionValue};
 use nu_ansi_term::Color::Red;
 use unicorn_engine::unicorn_const::Prot;
 
@@ -89,6 +88,7 @@ fn parse_permission(prot: &str) -> Prot {
 }
 
 fn flush_plain_block(m: &mut Machine<'_>, lines: &[String], stdout: &mut io::Stdout) {
+    m.push_undo_snapshot();
     match m.run_text_block(lines) {
         Ok(BlockResult::DefinedFunction {
             name,
@@ -133,12 +133,34 @@ fn flush_plain_block(m: &mut Machine<'_>, lines: &[String], stdout: &mut io::Std
     }
 }
 
+fn parse_reg_assignment(rest: &str) -> Result<(String, String), String> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err("usage: :reg <name>=<val>".to_string());
+    }
+    if let Some((k, v)) = trimmed.split_once('=') {
+        let name = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if name.is_empty() || val.is_empty() {
+            return Err("usage: :reg <name>=<val>".to_string());
+        }
+        return Ok((name, val));
+    }
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.len() == 2 {
+        return Ok((parts[0].to_ascii_lowercase(), parts[1].to_string()));
+    }
+    Err("usage: :reg <name>=<val>".to_string())
+}
+
 /// Process a single top-level line in the plain REPL. Returns `true` if the REPL should exit.
 fn handle_plain_top_level_line(
     m: &mut Machine<'_>,
     line: &str,
     pending_block: &mut Option<PendingBlock>,
     section_scope: &mut Option<SectionScope>,
+    session_lines: &mut Vec<String>,
+    allow_load: bool,
     stdout: &mut io::Stdout,
 ) -> bool {
     if let Some(mut scope) = section_scope.take() {
@@ -174,6 +196,199 @@ fn handle_plain_top_level_line(
         return false;
     }
 
+    if trimmed == ":undo" {
+        match m.undo() {
+            Ok(left) => {
+                println!("[undo] restored snapshot ({} left)", left);
+                m.print_register();
+                m.print_stack();
+            }
+            Err(err) => println!("undo error: {}", err),
+        }
+        return false;
+    }
+    if trimmed == ":reset" {
+        match m.reset() {
+            Ok(()) => {
+                *pending_block = None;
+                *section_scope = None;
+                session_lines.clear();
+                println!("[reset] session restarted");
+                m.print_register();
+                m.print_stack();
+            }
+            Err(e) => println!("reset error: {:?}", e),
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":mem")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.is_empty() {
+            println!("usage: :mem <addr|reg|sym> [len]");
+        } else {
+            match m.resolve_expr_u64(parts[0]) {
+                Ok(addr) => {
+                    let len = parts
+                        .get(1)
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(64);
+                    match m.format_mem_dump(addr, len) {
+                        Ok(lines) => {
+                            for l in lines {
+                                println!("{}", l);
+                            }
+                        }
+                        Err(err) => println!("{}", err),
+                    }
+                }
+                Err(err) => println!("{}", err),
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":dis")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        let addr_res = if let Some(target) = parts.first() {
+            m.resolve_expr_u64(target)
+        } else {
+            let ip_reg = if m.byte_size == 8 { "rip" } else { "eip" };
+            m.resolve_expr_u64(ip_reg)
+        };
+        match addr_res {
+            Ok(addr) => {
+                let count = parts
+                    .get(1)
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(8);
+                match m.format_disasm(addr, count) {
+                    Ok(lines) => {
+                        for l in lines {
+                            println!("{}", l);
+                        }
+                    }
+                    Err(err) => println!("{}", err),
+                }
+            }
+            Err(err) => println!("{}", err),
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":reg")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        match parse_reg_assignment(rest) {
+            Ok((name, val_str)) => match m.resolve_expr_u64(&val_str) {
+                Ok(val) => {
+                    m.push_undo_snapshot();
+                    match m.reg_write_by_name(&name, val) {
+                        Ok(()) => {
+                            println!("[reg] {} = 0x{:x} ({})", name, val, val);
+                            m.print_register();
+                        }
+                        Err(e) => println!("reg error: {:?}", e),
+                    }
+                }
+                Err(err) => println!("{}", err),
+            },
+            Err(err) => println!("{}", err),
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":save")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        let path = rest.trim();
+        if path.is_empty() {
+            println!("usage: :save <path>");
+        } else {
+            let content = format!("{}\n", session_lines.join("\n"));
+            match std::fs::write(path, content) {
+                Ok(()) => println!("[save] wrote {} lines to {}", session_lines.len(), path),
+                Err(e) => println!("save error: {}", e),
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix(":load")
+        && (rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        if !allow_load {
+            println!("nested :load is not allowed");
+            return false;
+        }
+        let path = rest.trim();
+        if path.is_empty() {
+            println!("usage: :load <path>");
+        } else {
+            match std::fs::read_to_string(path) {
+                Ok(content) => {
+                    println!("[load] running {}", path);
+                    for file_line in content.lines() {
+                        if let Some(mut block) = pending_block.take() {
+                            match block.feed_line(file_line) {
+                                BlockLineAction::Continue { .. } => {
+                                    *pending_block = Some(block);
+                                }
+                                BlockLineAction::Finish(block_lines) => {
+                                    session_lines.extend(block_lines.iter().cloned());
+                                    session_lines.push(String::new());
+                                    flush_plain_block(m, &block_lines, stdout);
+                                }
+                                BlockLineAction::FinishAndReplay(block_lines) => {
+                                    session_lines.extend(block_lines.iter().cloned());
+                                    session_lines.push(String::new());
+                                    flush_plain_block(m, &block_lines, stdout);
+                                    if handle_plain_top_level_line(
+                                        m,
+                                        file_line,
+                                        pending_block,
+                                        section_scope,
+                                        session_lines,
+                                        false,
+                                        stdout,
+                                    ) {
+                                        return true;
+                                    }
+                                }
+                                BlockLineAction::IndentationError(msg) => {
+                                    println!("IndentationError: {}", msg);
+                                }
+                            }
+                            continue;
+                        }
+                        if handle_plain_top_level_line(
+                            m,
+                            file_line,
+                            pending_block,
+                            section_scope,
+                            session_lines,
+                            false,
+                            stdout,
+                        ) {
+                            return true;
+                        }
+                    }
+                    if let Some(block) = pending_block.take() {
+                        match block.finish_eof() {
+                            Ok(block_lines) => {
+                                session_lines.extend(block_lines.iter().cloned());
+                                session_lines.push(String::new());
+                                flush_plain_block(m, &block_lines, stdout);
+                            }
+                            Err(msg) => println!("IndentationError: {}", msg),
+                        }
+                    }
+                }
+                Err(e) => println!("load error: {}", e),
+            }
+        }
+        return false;
+    }
+
     #[cfg(all(windows, target_arch = "x86_64"))]
     if trimmed == ":exports" {
         m.print_exports();
@@ -196,6 +411,7 @@ fn handle_plain_top_level_line(
     match m.apply_directive(line) {
         Ok(DirectiveOutcome::NotDirective) => {}
         Ok(DirectiveOutcome::SectionChanged(sec)) => {
+            session_lines.push(line.trim_end().to_string());
             println!("[section] active section -> {}", sec.label());
             if sec == SectionKind::Text {
                 *section_scope = None;
@@ -205,6 +421,7 @@ fn handle_plain_top_level_line(
             return false;
         }
         Ok(DirectiveOutcome::DefinedConst { name, value }) => {
+            session_lines.push(line.trim_end().to_string());
             println!("[equ] {} = {} (0x{:x})", name, value, value as u64);
             return false;
         }
@@ -214,6 +431,7 @@ fn handle_plain_top_level_line(
             address,
             bytes,
         }) => {
+            session_lines.push(line.trim_end().to_string());
             println!(
                 "[{}] {} @ 0x{:016x} ({} bytes: {})",
                 section.label(),
@@ -229,6 +447,7 @@ fn handle_plain_top_level_line(
             address,
             size,
         }) => {
+            session_lines.push(line.trim_end().to_string());
             println!(
                 "[.bss] {} @ 0x{:016x} ({} bytes zeroed)",
                 name.as_deref().unwrap_or("<anon>"),
@@ -274,6 +493,8 @@ fn handle_plain_top_level_line(
             if let Some(w) = r.warning {
                 println!("decode warning: {}", w);
             }
+            m.push_undo_snapshot();
+            session_lines.push(trimmed.to_string());
             m.write_instruction(r.bytes);
             let out = m.drain_child_output();
             if !out.is_empty() {
@@ -297,6 +518,7 @@ fn run_plain_repl(m: &mut Machine<'_>) {
     let mut stdout = io::stdout();
     let mut pending_block: Option<PendingBlock> = None;
     let mut section_scope: Option<SectionScope> = None;
+    let mut session_lines: Vec<String> = Vec::new();
     for line_res in stdin.lock().lines() {
         let prompt = if pending_block.is_some() || section_scope.is_some() {
             "... "
@@ -313,15 +535,21 @@ fn run_plain_repl(m: &mut Machine<'_>) {
                             pending_block = Some(block);
                         }
                         BlockLineAction::Finish(block_lines) => {
+                            session_lines.extend(block_lines.iter().cloned());
+                            session_lines.push(String::new());
                             flush_plain_block(m, &block_lines, &mut stdout);
                         }
                         BlockLineAction::FinishAndReplay(block_lines) => {
+                            session_lines.extend(block_lines.iter().cloned());
+                            session_lines.push(String::new());
                             flush_plain_block(m, &block_lines, &mut stdout);
                             if handle_plain_top_level_line(
                                 m,
                                 &line,
                                 &mut pending_block,
                                 &mut section_scope,
+                                &mut session_lines,
+                                true,
                                 &mut stdout,
                             ) {
                                 break;
@@ -339,6 +567,8 @@ fn run_plain_repl(m: &mut Machine<'_>) {
                     &line,
                     &mut pending_block,
                     &mut section_scope,
+                    &mut session_lines,
+                    true,
                     &mut stdout,
                 ) {
                     break;
@@ -425,29 +655,29 @@ fn main() {
 
     // machine init
     if m.backend() == Backend::Unicorn {
-        m.set_sp(args.initial_sp)
-            .expect("failed to write stack pointer");
-        m.set_fp(args.initial_fp)
-            .expect("failed to write stack frame");
-
         let mem_prot = parse_permission(&args.initial_mem_prot);
-        m.mem_map(args.initial_mem_begin, args.initial_mem_size, mem_prot)
-            .expect("failed to mem map");
+        m.configure_unicorn(
+            args.initial_sp,
+            args.initial_fp,
+            args.initial_mem_begin,
+            args.initial_mem_size,
+            mem_prot,
+        )
+        .expect("failed to configure unicorn");
     }
 
     // Workaround for upstream Keystone bug (`ks.cpp` calls `MAI->setRadix(16)` at the start
     // of `ks_option`). `ks_open` already defaults to Intel syntax with decimal (radix 10),
     // so skip calling `option(SYNTAX, INTEL)` to preserve decimal bare integers (`-11`, `32`).
     if syntax != AssemblerSyntax::INTEL {
-        let ass_syntax = match syntax {
+        let syntax_name = match syntax {
             AssemblerSyntax::INTEL => unreachable!(),
-            AssemblerSyntax::ATT => OptionValue::SYNTAX_ATT,
-            AssemblerSyntax::GAS => OptionValue::SYNTAX_GAS,
-            AssemblerSyntax::MASM => OptionValue::SYNTAX_MASM,
-            AssemblerSyntax::NASM => OptionValue::SYNTAX_NASM,
+            AssemblerSyntax::ATT => "att",
+            AssemblerSyntax::GAS => "gas",
+            AssemblerSyntax::MASM => "masm",
+            AssemblerSyntax::NASM => "nasm",
         };
-        m.assembler
-            .option(OptionType::SYNTAX, ass_syntax)
+        m.set_syntax_by_name(syntax_name)
             .expect("failed to change assembler syntax");
     }
 

@@ -646,6 +646,10 @@ impl NativeUnix64 {
         Ok(buf)
     }
 
+    pub fn write_mem(&self, address: u64, data: &[u8]) -> Result<(), String> {
+        self.write_static_mem(super::statics::SectionKind::Data, address, data)
+    }
+
     fn refresh_regs(&mut self) -> Result<(), String> {
         let mut iov = libc::iovec {
             iov_base: (&raw mut self.last_regs).cast(),
