@@ -6,7 +6,12 @@ use std::ptr::{null, null_mut};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const PAGE_SIZE: usize = 0x1000;
+const TEXT_SECTION_SIZE: usize = 0x10000; // 64 KiB persistent .text + scratch slot
+const STATIC_SECTION_SIZE: usize = 0x10000;
+const RODATA_OFFSET: usize = 0x20000;
+const DATA_OFFSET: usize = 0x30000;
+const BSS_OFFSET: usize = 0x40000;
+const ARENA_SIZE: usize = BSS_OFFSET + STATIC_SECTION_SIZE; // 320 KiB total arena
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 const NT_PRSTATUS: usize = 1;
 
@@ -21,17 +26,36 @@ pub fn run_stub(pipe_fd: c_int) -> ! {
         // Terminate child automatically if parent exits unexpectedly.
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
 
-        // Allocate a strictly RX page (DEP & W^X compliant; parent writes instructions
-        // via PTRACE_POKETEXT which uses kernel FOLL_FORCE without requiring RWX).
+        // Allocate a 320 KiB arena:
+        // - +0x00000 (64K): .text (PROT_READ | PROT_EXEC, DEP & W^X safe)
+        // - +0x20000 (64K): .rodata (PROT_READ, true read-only)
+        // - +0x30000 (64K): .data (PROT_READ | PROT_WRITE)
+        // - +0x40000 (64K): .bss (PROT_READ | PROT_WRITE, zero-initialized)
         let code_ptr = libc::mmap(
             null_mut(),
-            PAGE_SIZE,
-            libc::PROT_READ | libc::PROT_EXEC,
+            ARENA_SIZE,
+            libc::PROT_READ | libc::PROT_WRITE,
             libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
             -1,
             0,
         );
         if code_ptr == libc::MAP_FAILED {
+            libc::_exit(1);
+        }
+        if libc::mprotect(
+            code_ptr,
+            TEXT_SECTION_SIZE,
+            libc::PROT_READ | libc::PROT_EXEC,
+        ) != 0
+        {
+            libc::_exit(1);
+        }
+        if libc::mprotect(
+            code_ptr.cast::<u8>().add(RODATA_OFFSET).cast(),
+            STATIC_SECTION_SIZE,
+            libc::PROT_READ,
+        ) != 0
+        {
             libc::_exit(1);
         }
 
@@ -69,6 +93,7 @@ pub fn run_stub(pipe_fd: c_int) -> ! {
 
 pub struct NativeUnix64 {
     child_pid: libc::pid_t,
+    stdin_write_fd: c_int,
     stdout_read_fd: c_int,
     code_base: u64,
     last_regs: libc::user_regs_struct,
@@ -100,6 +125,19 @@ impl NativeUnix64 {
         let out_read_fd = out_fds[0];
         let out_write_fd = out_fds[1];
 
+        let mut in_fds: [c_int; 2] = [0; 2];
+        if unsafe { libc::pipe(in_fds.as_mut_ptr()) } != 0 {
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
+                libc::close(out_read_fd);
+                libc::close(out_write_fd);
+            }
+            return Err(format!("stdin pipe failed: {}", IoError::last_os_error()));
+        }
+        let in_read_fd = in_fds[0];
+        let in_write_fd = in_fds[1];
+
         let mut file_actions: libc::posix_spawn_file_actions_t = unsafe { zeroed() };
         let rc_init = unsafe { libc::posix_spawn_file_actions_init(&mut file_actions) };
         if rc_init != 0 {
@@ -108,6 +146,8 @@ impl NativeUnix64 {
                 libc::close(write_fd);
                 libc::close(out_read_fd);
                 libc::close(out_write_fd);
+                libc::close(in_read_fd);
+                libc::close(in_write_fd);
             }
             return Err(format!(
                 "posix_spawn_file_actions_init failed: errno {}",
@@ -115,11 +155,14 @@ impl NativeUnix64 {
             ));
         }
 
-        // Child closes read ends, redirects stdout/stderr to out_write_fd,
+        // Child closes unused ends, redirects stdin/stdout/stderr to pipes,
         // and inherits write_fd to report its mmap code_base.
         let actions_ok = unsafe {
             libc::posix_spawn_file_actions_addclose(&mut file_actions, read_fd) == 0
                 && libc::posix_spawn_file_actions_addclose(&mut file_actions, out_read_fd) == 0
+                && libc::posix_spawn_file_actions_addclose(&mut file_actions, in_write_fd) == 0
+                && libc::posix_spawn_file_actions_adddup2(&mut file_actions, in_read_fd, 0) == 0
+                && libc::posix_spawn_file_actions_addclose(&mut file_actions, in_read_fd) == 0
                 && libc::posix_spawn_file_actions_adddup2(&mut file_actions, out_write_fd, 1) == 0
                 && libc::posix_spawn_file_actions_adddup2(&mut file_actions, out_write_fd, 2) == 0
                 && libc::posix_spawn_file_actions_addclose(&mut file_actions, out_write_fd) == 0
@@ -131,6 +174,8 @@ impl NativeUnix64 {
                 libc::close(write_fd);
                 libc::close(out_read_fd);
                 libc::close(out_write_fd);
+                libc::close(in_read_fd);
+                libc::close(in_write_fd);
             }
             return Err("posix_spawn_file_actions setup failed".to_string());
         }
@@ -159,11 +204,13 @@ impl NativeUnix64 {
             libc::posix_spawn_file_actions_destroy(&mut file_actions);
             libc::close(write_fd);
             libc::close(out_write_fd);
+            libc::close(in_read_fd);
         }
         if rc_spawn != 0 {
             unsafe {
                 libc::close(read_fd);
                 libc::close(out_read_fd);
+                libc::close(in_write_fd);
             }
             return Err(format!("posix_spawn failed: errno {}", rc_spawn));
         }
@@ -191,6 +238,7 @@ impl NativeUnix64 {
                 unsafe {
                     libc::close(read_fd);
                     libc::close(out_read_fd);
+                    libc::close(in_write_fd);
                     libc::kill(child_pid, libc::SIGKILL);
                     let mut st = 0;
                     libc::waitpid(child_pid, &mut st, 0);
@@ -206,6 +254,7 @@ impl NativeUnix64 {
 
         let mut instance = Self {
             child_pid,
+            stdin_write_fd: in_write_fd,
             stdout_read_fd: out_read_fd,
             code_base,
             last_regs: unsafe { zeroed() },
@@ -263,6 +312,65 @@ impl NativeUnix64 {
         self.code_base
     }
 
+    pub fn static_layout(&self) -> super::statics::StaticLayout {
+        super::statics::StaticLayout {
+            rodata_base: self.code_base + RODATA_OFFSET as u64,
+            rodata_size: STATIC_SECTION_SIZE,
+            data_base: self.code_base + DATA_OFFSET as u64,
+            data_size: STATIC_SECTION_SIZE,
+            bss_base: self.code_base + BSS_OFFSET as u64,
+            bss_size: STATIC_SECTION_SIZE,
+        }
+    }
+
+    pub fn write_static_mem(
+        &self,
+        _section: super::statics::SectionKind,
+        address: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        // Write via PTRACE_POKEDATA word-by-word (preserving surrounding bytes on unaligned edges).
+        // PTRACE_POKEDATA uses kernel FOLL_FORCE, so .rodata stays strictly PROT_READ!
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let cur_addr = address + offset as u64;
+            let aligned_addr = cur_addr & !7u64;
+            let byte_off = (cur_addr - aligned_addr) as usize;
+            let copy_len = (8 - byte_off).min(data.len() - offset);
+
+            let mut word_bytes = if copy_len == 8 {
+                [0u8; 8]
+            } else {
+                let existing = self.read_mem(aligned_addr, 8)?;
+                existing.try_into().unwrap()
+            };
+            word_bytes[byte_off..byte_off + copy_len]
+                .copy_from_slice(&data[offset..offset + copy_len]);
+            let word = u64::from_le_bytes(word_bytes) as usize;
+
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_POKEDATA,
+                    self.child_pid,
+                    aligned_addr as *mut c_void,
+                    word as *mut c_void,
+                )
+            };
+            if rc < 0 {
+                return Err(format!(
+                    "PTRACE_POKEDATA(0x{:016x}) failed: {}",
+                    aligned_addr,
+                    IoError::last_os_error()
+                ));
+            }
+            offset += copy_len;
+        }
+        Ok(())
+    }
+
     pub fn fs_base(&self) -> u64 {
         self.last_regs.fs_base
     }
@@ -284,49 +392,80 @@ impl NativeUnix64 {
         collected
     }
 
-    pub fn execute(&mut self, bytes: &[u8]) -> Result<(), String> {
+    pub fn write_stdin(&self, data: &[u8]) -> Result<usize, String> {
+        if self.stdin_write_fd < 0 {
+            return Err("child stdin pipe is not open".to_string());
+        }
         if let Some(code) = self.exited {
             return Err(format!("child process already exited (code {})", code));
         }
+        let mut total = 0usize;
+        while total < data.len() {
+            let n = unsafe {
+                libc::write(
+                    self.stdin_write_fd,
+                    data[total..].as_ptr().cast(),
+                    data.len() - total,
+                )
+            };
+            if n < 0 {
+                return Err(format!("write(stdin) failed: {}", IoError::last_os_error()));
+            }
+            if n == 0 {
+                break;
+            }
+            total += n as usize;
+        }
+        Ok(total)
+    }
+
+    pub fn write_code_at(&self, offset: usize, bytes: &[u8]) -> Result<(), String> {
         if bytes.is_empty() {
             return Ok(());
         }
-        if bytes.len() >= PAGE_SIZE {
+        if offset
+            .checked_add(bytes.len())
+            .is_none_or(|end| end > TEXT_SECTION_SIZE)
+        {
             return Err(format!(
-                "assembled instruction exceeds {} byte buffer",
-                PAGE_SIZE - 1
+                "code exceeds {} byte .text section",
+                TEXT_SECTION_SIZE
+            ));
+        }
+        self.write_static_mem(
+            super::statics::SectionKind::Text,
+            self.code_base + offset as u64,
+            bytes,
+        )
+    }
+
+    pub fn start_execute_at(&mut self, offset: usize, bytes: &[u8]) -> Result<u64, String> {
+        if let Some(code) = self.exited {
+            return Err(format!("child process already exited (code {})", code));
+        }
+        if offset
+            .checked_add(bytes.len() + 1)
+            .is_none_or(|end| end > TEXT_SECTION_SIZE)
+        {
+            return Err(format!(
+                "assembled instruction exceeds {} byte .text section",
+                TEXT_SECTION_SIZE
             ));
         }
 
-        // Build instruction + int3 (0xCC), padded with NOPs to an 8-byte word boundary.
-        let mut payload = Vec::with_capacity((bytes.len() + 1 + 7) & !7);
+        // Write instruction + int3 (0xCC) at code_base + offset via PTRACE_POKEDATA
+        // (uses kernel FOLL_FORCE; .text stays strictly PROT_READ | PROT_EXEC).
+        let mut payload = Vec::with_capacity(bytes.len() + 1);
         payload.extend_from_slice(bytes);
         payload.push(0xCC);
-        while !payload.len().is_multiple_of(8) {
-            payload.push(0x90);
-        }
+        self.write_static_mem(
+            super::statics::SectionKind::Text,
+            self.code_base + offset as u64,
+            &payload,
+        )?;
 
-        for (i, chunk) in payload.chunks_exact(8).enumerate() {
-            let word = u64::from_le_bytes(chunk.try_into().unwrap()) as usize;
-            let addr = (self.code_base + (i * 8) as u64) as *mut c_void;
-            let rc = unsafe {
-                libc::ptrace(
-                    libc::PTRACE_POKETEXT,
-                    self.child_pid,
-                    addr,
-                    word as *mut c_void,
-                )
-            };
-            if rc < 0 {
-                return Err(format!(
-                    "PTRACE_POKETEXT(0x{:016x}) failed: {}",
-                    self.code_base + (i * 8) as u64,
-                    IoError::last_os_error()
-                ));
-            }
-        }
-
-        self.last_regs.rip = self.code_base;
+        let entry_rip = self.code_base + offset as u64;
+        self.last_regs.rip = entry_rip;
         self.last_regs.orig_rax = u64::MAX;
         self.apply_regs()?;
 
@@ -342,24 +481,23 @@ impl NativeUnix64 {
             return Err(format!("PTRACE_CONT failed: {}", IoError::last_os_error()));
         }
 
-        let deadline = Instant::now() + EXEC_TIMEOUT;
-        let expected_bp = self.code_base + bytes.len() as u64;
+        Ok(entry_rip + bytes.len() as u64)
+    }
 
+    pub fn poll_execute(&mut self, expected_bp: u64, wait_ms: u32) -> super::machine::ExecPoll {
+        let deadline = Instant::now() + Duration::from_millis(u64::from(wait_ms));
         loop {
             let mut status: c_int = 0;
             let waited = unsafe { libc::waitpid(self.child_pid, &mut status, libc::WNOHANG) };
             if waited < 0 {
-                return Err(format!("waitpid failed: {}", IoError::last_os_error()));
+                return super::machine::ExecPoll::Finished(Err(format!(
+                    "waitpid failed: {}",
+                    IoError::last_os_error()
+                )));
             }
             if waited == 0 {
                 if Instant::now() >= deadline {
-                    unsafe {
-                        libc::kill(self.child_pid, libc::SIGSTOP);
-                        let mut st = 0;
-                        libc::waitpid(self.child_pid, &mut st, 0);
-                    }
-                    let _ = self.refresh_regs();
-                    return Err("execution timed out (10s)".to_string());
+                    return super::machine::ExecPoll::Running;
                 }
                 thread::sleep(Duration::from_millis(1));
                 continue;
@@ -367,26 +505,67 @@ impl NativeUnix64 {
 
             if libc::WIFSTOPPED(status) {
                 let sig = libc::WSTOPSIG(status);
-                self.refresh_regs()?;
+                if let Err(err) = self.refresh_regs() {
+                    return super::machine::ExecPoll::Finished(Err(err));
+                }
                 if sig == libc::SIGTRAP {
                     if self.last_regs.rip == expected_bp + 1 {
                         self.last_regs.rip = expected_bp;
                     }
-                    return Ok(());
+                    return super::machine::ExecPoll::Finished(Ok(()));
                 }
-                return Err(format!("signal {} at 0x{:016x}", sig, self.last_regs.rip));
+                return super::machine::ExecPoll::Finished(Err(format!(
+                    "signal {} at 0x{:016x}",
+                    sig, self.last_regs.rip
+                )));
             }
 
             if libc::WIFEXITED(status) {
                 let code = libc::WEXITSTATUS(status);
                 self.exited = Some(code);
-                return Err(format!("child process exited with code {}", code));
+                return super::machine::ExecPoll::Finished(Err(format!(
+                    "child process exited with code {}",
+                    code
+                )));
             }
 
             if libc::WIFSIGNALED(status) {
                 let sig = libc::WTERMSIG(status);
                 self.exited = Some(128 + sig);
-                return Err(format!("child process terminated by signal {}", sig));
+                return super::machine::ExecPoll::Finished(Err(format!(
+                    "child process terminated by signal {}",
+                    sig
+                )));
+            }
+        }
+    }
+
+    pub fn interrupt_execute(&mut self) {
+        unsafe {
+            libc::kill(self.child_pid, libc::SIGSTOP);
+            let mut st = 0;
+            libc::waitpid(self.child_pid, &mut st, 0);
+        }
+        let _ = self.refresh_regs();
+    }
+
+    pub fn execute_at(&mut self, offset: usize, bytes: &[u8]) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        let expected_bp = self.start_execute_at(offset, bytes)?;
+        let deadline = Instant::now() + EXEC_TIMEOUT;
+
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                self.interrupt_execute();
+                return Err("execution timed out (10s)".to_string());
+            }
+            let wait_ms = (deadline - now).as_millis().min(50) as u32;
+            match self.poll_execute(expected_bp, wait_ms) {
+                super::machine::ExecPoll::Running => continue,
+                super::machine::ExecPoll::Finished(res) => return res,
             }
         }
     }
@@ -412,10 +591,6 @@ impl NativeUnix64 {
             "rbp" => r.rbp,
             "rsp" => r.rsp,
             "flags" => r.eflags,
-            "cs" => r.cs,
-            "ss" => r.ss,
-            "ds" => r.ds,
-            "es" => r.es,
             "fs" => r.fs,
             "gs" => r.gs,
             _ => return Err(format!("unsupported register: {}", reg_name)),
@@ -523,6 +698,11 @@ impl Drop for NativeUnix64 {
                 libc::kill(self.child_pid, libc::SIGKILL);
                 let mut status: c_int = 0;
                 libc::waitpid(self.child_pid, &mut status, 0);
+            }
+        }
+        if self.stdin_write_fd >= 0 {
+            unsafe {
+                libc::close(self.stdin_write_fd);
             }
         }
         if self.stdout_read_fd >= 0 {

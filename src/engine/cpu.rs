@@ -197,7 +197,6 @@ impl ArchMeta for X64 {
             "r10", "r11", "r12", "r13", "end", //
             "r14", "r15", "end", //
             "rip", "rbp", "rsp", "end", //
-            "cs", "ss", "ds", "es", "end", //
             "fs", "gs", "end", "flags", "end", //
         ]
     }
@@ -223,10 +222,6 @@ impl ArchMeta for X64 {
             "rbp"   => i32::from(RegisterX86::RBP),
             "rsp"   => i32::from(RegisterX86::RSP),
             "flags" => i32::from(RegisterX86::EFLAGS),
-            "cs"    => i32::from(RegisterX86::CS),
-            "ss"    => i32::from(RegisterX86::SS),
-            "ds"    => i32::from(RegisterX86::DS),
-            "es"    => i32::from(RegisterX86::ES),
             "fs"    => i32::from(RegisterX86::FS),
             "gs"    => i32::from(RegisterX86::GS),
         }

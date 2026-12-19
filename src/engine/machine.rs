@@ -8,7 +8,33 @@ use super::cpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 use super::native_unix::NativeUnix64;
 #[cfg(all(windows, target_arch = "x86_64"))]
-use super::native_win::{ExportedSymbol, NativeWin64};
+use super::native_win::{ExportedSymbol, IocpEvent, IocpNotifier, NativeWin64};
+use super::statics::{
+    DirectiveOutcome, SectionKind, StaticLayout, StaticManager, StaticSymbolKind,
+    block_ends_with_ret, collect_defined_labels, join_block_lines, leading_label_name,
+};
+
+const UNICORN_TEXT_SIZE: usize = 0x10000;
+const UNICORN_RODATA_BASE: u64 = 0x2000_0000;
+const UNICORN_DATA_BASE: u64 = 0x2001_0000;
+const UNICORN_BSS_BASE: u64 = 0x2002_0000;
+const UNICORN_STATIC_SIZE: usize = 0x10000;
+
+#[derive(Debug)]
+pub enum BlockResult {
+    DefinedFunction {
+        name: String,
+        address: u64,
+        bytes_len: usize,
+        hex: String,
+    },
+    Executed {
+        label: Option<String>,
+        address: u64,
+        hex: String,
+        exec_error: Option<String>,
+    },
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
@@ -73,10 +99,53 @@ pub struct StackSnapshot {
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExecPoll {
+    Running,
+    Finished(Result<(), String>),
+}
+
+/// Handle for an in-flight non-blocking native execution (used by interactive TUI for live stdin/stdout).
+#[derive(Clone, Debug)]
+pub struct RunningExecution {
+    expected_bp: u64,
+    label_to_commit: Option<(String, u64, usize, usize)>,
+}
+
+pub enum StartExecResult {
+    /// Execution finished synchronously (Unicorn, empty bytes, or completed within fast-path).
+    Immediate(Result<(), String>),
+    /// Native child process is still running asynchronously; poll with `poll_execution`.
+    Running(RunningExecution),
+}
+
+pub enum StartBlockResult {
+    DefinedFunction {
+        name: String,
+        address: u64,
+        bytes_len: usize,
+        hex: String,
+    },
+    Immediate {
+        label: Option<String>,
+        address: u64,
+        hex: String,
+        exec_error: Option<String>,
+    },
+    Running {
+        label: Option<String>,
+        address: u64,
+        hex: String,
+        handle: RunningExecution,
+    },
+}
+
 pub struct Machine<'a> {
     pub register_map: HashMap<&'a str, i32>,
     pub assembler: keystone::Keystone,
     pub engine: ExecutionEngine,
+    pub statics: StaticManager,
+    pub text_cursor: usize,
     pub sorted_reg_names: Vec<&'a str>,
     pub byte_size: usize,
     pub previous_reg_value: HashMap<&'a str, u64>,
@@ -107,11 +176,34 @@ impl<'a> Machine<'a> {
             cpu::Mode::Mode64 => ("rsp", "rbp"),
         };
 
-        let (engine, prev_reg_value) = match backend {
+        let (engine, prev_reg_value, static_layout) = match backend {
             Backend::Unicorn => {
-                let emu = Self::init_unicorn(arch, mode)?;
+                let mut emu = Self::init_unicorn(arch, mode)?;
+                // Map static sections (.rodata RO, .data RW, .bss RW) outside default 512 MiB.
+                emu.mem_map(UNICORN_RODATA_BASE, UNICORN_STATIC_SIZE as u64, Prot::READ)
+                    .map_err(MachineError::Unicorn)?;
+                emu.mem_map(
+                    UNICORN_DATA_BASE,
+                    UNICORN_STATIC_SIZE as u64,
+                    Prot::READ | Prot::WRITE,
+                )
+                .map_err(MachineError::Unicorn)?;
+                emu.mem_map(
+                    UNICORN_BSS_BASE,
+                    UNICORN_STATIC_SIZE as u64,
+                    Prot::READ | Prot::WRITE,
+                )
+                .map_err(MachineError::Unicorn)?;
                 let prev = arch_meta.dump_registers(&emu);
-                (ExecutionEngine::Unicorn(emu), prev)
+                let layout = StaticLayout {
+                    rodata_base: UNICORN_RODATA_BASE,
+                    rodata_size: UNICORN_STATIC_SIZE,
+                    data_base: UNICORN_DATA_BASE,
+                    data_size: UNICORN_STATIC_SIZE,
+                    bss_base: UNICORN_BSS_BASE,
+                    bss_size: UNICORN_STATIC_SIZE,
+                };
+                (ExecutionEngine::Unicorn(emu), prev, layout)
             }
             #[cfg(all(windows, target_arch = "x86_64"))]
             Backend::Native => {
@@ -127,7 +219,8 @@ impl<'a> Machine<'a> {
                     let val = native.reg_read(reg_name).map_err(MachineError::Native)?;
                     prev.insert(reg_name, val);
                 }
-                (ExecutionEngine::Native(Box::new(native)), prev)
+                let layout = native.static_layout();
+                (ExecutionEngine::Native(Box::new(native)), prev, layout)
             }
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             Backend::Native => {
@@ -143,13 +236,16 @@ impl<'a> Machine<'a> {
                     let val = native.reg_read(reg_name).map_err(MachineError::Native)?;
                     prev.insert(reg_name, val);
                 }
-                (ExecutionEngine::Native(Box::new(native)), prev)
+                let layout = native.static_layout();
+                (ExecutionEngine::Native(Box::new(native)), prev, layout)
             }
         };
 
         Ok(Self {
             engine,
             assembler,
+            statics: StaticManager::new(static_layout),
+            text_cursor: 0,
 
             register_map,
             sorted_reg_names,
@@ -188,7 +284,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    pub fn code_address(&self) -> u64 {
+    pub fn text_base(&self) -> u64 {
         match &self.engine {
             ExecutionEngine::Unicorn(_) => 0,
             #[cfg(any(
@@ -197,6 +293,10 @@ impl<'a> Machine<'a> {
             ))]
             ExecutionEngine::Native(native) => native.code_base(),
         }
+    }
+
+    pub fn code_address(&self) -> u64 {
+        self.text_base() + self.text_cursor as u64
     }
 
     pub fn mem_map(&mut self, begin: u64, size: u64, prot: Prot) -> Result<(), MachineError> {
@@ -254,8 +354,24 @@ impl<'a> Machine<'a> {
         }
     }
 
-    pub fn drain_child_output(&self) -> Vec<u8> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn iocp_notifier(&self) -> Option<IocpNotifier> {
         match &self.engine {
+            ExecutionEngine::Native(native) => Some(native.iocp_notifier()),
+            ExecutionEngine::Unicorn(_) => None,
+        }
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    pub fn wait_iocp_event(&mut self, timeout_ms: u32) -> Option<IocpEvent> {
+        match &mut self.engine {
+            ExecutionEngine::Native(native) => native.wait_iocp_event(timeout_ms),
+            ExecutionEngine::Unicorn(_) => None,
+        }
+    }
+
+    pub fn drain_child_output(&mut self) -> Vec<u8> {
+        match &mut self.engine {
             ExecutionEngine::Unicorn(_) => Vec::new(),
             #[cfg(any(
                 all(windows, target_arch = "x86_64"),
@@ -265,8 +381,27 @@ impl<'a> Machine<'a> {
         }
     }
 
+    pub fn write_child_stdin(&self, data: &[u8]) -> Result<usize, MachineError> {
+        match &self.engine {
+            ExecutionEngine::Unicorn(_) => Err(MachineError::Unsupported),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => {
+                native.write_stdin(data).map_err(MachineError::Native)
+            }
+        }
+    }
+
     pub fn status_summary(&self) -> String {
-        let mut s = format!("{:?} {:?} | {:?}", self.cpu.0, self.cpu.1, self.backend());
+        let mut s = format!(
+            "{:?} {:?} | {:?} | [{}]",
+            self.cpu.0,
+            self.cpu.1,
+            self.backend(),
+            self.statics.active_section().label()
+        );
         #[cfg(all(windows, target_arch = "x86_64"))]
         if let ExecutionEngine::Native(native) = &self.engine {
             s.push_str(&format!(
@@ -289,6 +424,106 @@ impl<'a> Machine<'a> {
             ));
         }
         s
+    }
+
+    pub fn write_static_mem(
+        &mut self,
+        section: SectionKind,
+        address: u64,
+        data: &[u8],
+    ) -> Result<(), String> {
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => emu
+                .mem_write(address, data)
+                .map_err(|e| format!("unicorn mem_write failed: {:?}", e)),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => native.write_static_mem(section, address, data),
+        }
+    }
+
+    pub fn apply_directive(&mut self, line: &str) -> Result<DirectiveOutcome, String> {
+        let outcome = self.statics.try_apply_directive(line)?;
+        match &outcome {
+            DirectiveOutcome::AllocatedData {
+                section,
+                address,
+                bytes,
+                ..
+            } => {
+                self.write_static_mem(*section, *address, bytes)?;
+            }
+            DirectiveOutcome::ReservedBss { address, size, .. } => {
+                let zeros = vec![0u8; *size];
+                self.write_static_mem(SectionKind::Bss, *address, &zeros)?;
+            }
+            DirectiveOutcome::NotDirective
+            | DirectiveOutcome::SectionChanged(_)
+            | DirectiveOutcome::DefinedConst { .. } => {}
+        }
+        Ok(outcome)
+    }
+
+    pub fn format_statics(&self) -> Vec<String> {
+        let layout = self.statics.layout();
+        let mut lines = vec![
+            format!(
+                "sections: {} = 0x{:016x} (RO) | .data = 0x{:016x} (RW) | .bss = 0x{:016x} (RW)",
+                SectionKind::Rodata.label(),
+                layout.rodata_base,
+                layout.data_base,
+                layout.bss_base
+            ),
+            format!("active  : {}", self.statics.active_section().label()),
+        ];
+        for sym in self.statics.symbols() {
+            match sym.kind {
+                StaticSymbolKind::SectionData {
+                    section,
+                    address,
+                    size,
+                } => {
+                    lines.push(format!(
+                        "{:<24} {:<8} addr=0x{:016x} size={} (0x{:x})",
+                        sym.name,
+                        section.label(),
+                        address,
+                        size,
+                        size
+                    ));
+                }
+                StaticSymbolKind::Constant(val) => {
+                    if val < 0 {
+                        lines.push(format!(
+                            "{:<24} {:<8} value={} (-0x{:x})",
+                            sym.name,
+                            "equ",
+                            val,
+                            val.unsigned_abs()
+                        ));
+                    } else {
+                        lines.push(format!(
+                            "{:<24} {:<8} value={} (0x{:x})",
+                            sym.name, "equ", val, val as u64
+                        ));
+                    }
+                }
+            }
+        }
+        lines
+    }
+
+    pub fn print_statics(&self) {
+        println!(
+            "{}",
+            Yellow.paint("----------------- static symbols -----------------")
+        );
+        for line in self.format_statics() {
+            println!("{}", line);
+        }
+        println!();
     }
 
     pub(crate) fn init_unicorn(
@@ -464,21 +699,49 @@ impl<'a> Machine<'a> {
     }
 
     pub fn asm(&self, str: String, address: u64) -> Result<AsmResult, Error> {
+        let local_labels = collect_defined_labels(&str);
+        let resolved_statics = self
+            .statics
+            .resolve_symbols_in_asm_skip(&str, &local_labels);
         #[cfg(all(windows, target_arch = "x86_64"))]
         let input = match &self.engine {
-            ExecutionEngine::Native(native) => native.resolve_symbols(&str),
-            ExecutionEngine::Unicorn(_) => str,
+            ExecutionEngine::Native(native) => native.resolve_symbols(&resolved_statics),
+            ExecutionEngine::Unicorn(_) => resolved_statics,
         };
         #[cfg(not(all(windows, target_arch = "x86_64")))]
-        let input = str;
+        let input = resolved_statics;
 
         self.assembler.asm(input, address)
     }
 
-    pub fn execute_instruction(&mut self, byte_arr: Vec<u8>) -> Result<(), String> {
+    pub fn write_code_at(&mut self, offset: usize, byte_arr: &[u8]) -> Result<(), String> {
         match &mut self.engine {
             ExecutionEngine::Unicorn(emu) => {
-                let address = 0x0000;
+                if offset
+                    .checked_add(byte_arr.len())
+                    .is_none_or(|end| end > UNICORN_TEXT_SIZE)
+                {
+                    return Err(format!(
+                        "code exceeds {} byte .text section",
+                        UNICORN_TEXT_SIZE
+                    ));
+                }
+                emu.mem_write(offset as u64, byte_arr)
+                    .map_err(|e| format!("unicorn mem_write failed: {:?}", e))
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => native.write_code_at(offset, byte_arr),
+        }
+    }
+
+    pub fn execute_instruction(&mut self, byte_arr: Vec<u8>) -> Result<(), String> {
+        let offset = self.text_cursor;
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let address = offset as u64;
                 let _ = emu.mem_write(address, &byte_arr);
                 let _ = emu.emu_start(
                     address,
@@ -492,7 +755,190 @@ impl<'a> Machine<'a> {
                 all(windows, target_arch = "x86_64"),
                 all(target_os = "linux", target_arch = "x86_64")
             ))]
-            ExecutionEngine::Native(native) => native.execute(&byte_arr),
+            ExecutionEngine::Native(native) => native.execute_at(offset, &byte_arr),
+        }
+    }
+
+    /// Start executing an instruction with a 20ms fast-path.
+    /// Fast instructions complete immediately; blocking calls (e.g. `ReadFile` on stdin) return `Running`.
+    pub fn start_execute_instruction(&mut self, byte_arr: Vec<u8>) -> StartExecResult {
+        if byte_arr.is_empty() {
+            return StartExecResult::Immediate(Ok(()));
+        }
+        let offset = self.text_cursor;
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let address = offset as u64;
+                let _ = emu.mem_write(address, &byte_arr);
+                let _ = emu.emu_start(
+                    address,
+                    address + byte_arr.len() as u64,
+                    10 * SECOND_SCALE,
+                    1000,
+                );
+                StartExecResult::Immediate(Ok(()))
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => match native.start_execute_at(offset, &byte_arr) {
+                Ok(expected_bp) => match native.poll_execute(expected_bp, 20) {
+                    ExecPoll::Finished(res) => StartExecResult::Immediate(res),
+                    ExecPoll::Running => StartExecResult::Running(RunningExecution {
+                        expected_bp,
+                        label_to_commit: None,
+                    }),
+                },
+                Err(err) => StartExecResult::Immediate(Err(err)),
+            },
+        }
+    }
+
+    /// Non-blocking poll of an in-flight native execution.
+    pub fn poll_execution(&mut self, handle: &RunningExecution, wait_ms: u32) -> ExecPoll {
+        let poll = match &mut self.engine {
+            ExecutionEngine::Unicorn(_) => ExecPoll::Finished(Ok(())),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => native.poll_execute(handle.expected_bp, wait_ms),
+        };
+        if matches!(poll, ExecPoll::Finished(_)) {
+            self.commit_running_label(handle);
+        }
+        poll
+    }
+
+    /// Interrupt an in-flight native execution (e.g. Ctrl-C during ReadFile or infinite loop).
+    pub fn interrupt_execution(&mut self, handle: &RunningExecution) {
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        if let ExecutionEngine::Native(native) = &mut self.engine {
+            native.interrupt_execute();
+        }
+        self.commit_running_label(handle);
+    }
+
+    pub fn commit_running_label(&mut self, handle: &RunningExecution) {
+        if let Some((ref name, entry_addr, len, next_cursor)) = handle.label_to_commit {
+            self.statics
+                .define_text_label(name.clone(), entry_addr, len);
+            self.text_cursor = next_cursor;
+        }
+    }
+
+    /// Non-blocking variant of `run_text_block` for the interactive TUI.
+    pub fn start_text_block(&mut self, lines: &[String]) -> Result<StartBlockResult, Error> {
+        let source = join_block_lines(lines);
+        let primary_label = leading_label_name(lines);
+        let is_function = primary_label.is_some() && block_ends_with_ret(lines);
+
+        let entry_offset = self.text_cursor;
+        let entry_addr = self.code_address();
+        let encoded = self.asm(source, entry_addr)?;
+        let hex = encoded.to_string();
+
+        if is_function {
+            let name = primary_label.unwrap();
+            let len = encoded.bytes.len();
+            if let Err(err) = self.write_code_at(entry_offset, &encoded.bytes) {
+                return Ok(StartBlockResult::Immediate {
+                    label: Some(name),
+                    address: entry_addr,
+                    hex,
+                    exec_error: Some(err),
+                });
+            }
+            self.statics
+                .define_text_label(name.clone(), entry_addr, len);
+            self.text_cursor = (entry_offset + len + 15) & !15;
+            Ok(StartBlockResult::DefinedFunction {
+                name,
+                address: entry_addr,
+                bytes_len: len,
+                hex,
+            })
+        } else {
+            let len = encoded.bytes.len();
+            let next_cursor = (entry_offset + len + 1 + 15) & !15;
+            match self.start_execute_instruction(encoded.bytes) {
+                StartExecResult::Immediate(res) => {
+                    if let Some(ref name) = primary_label {
+                        self.statics
+                            .define_text_label(name.clone(), entry_addr, len);
+                        self.text_cursor = next_cursor;
+                    }
+                    Ok(StartBlockResult::Immediate {
+                        label: primary_label,
+                        address: entry_addr,
+                        hex,
+                        exec_error: res.err(),
+                    })
+                }
+                StartExecResult::Running(mut handle) => {
+                    if let Some(ref name) = primary_label {
+                        handle.label_to_commit = Some((name.clone(), entry_addr, len, next_cursor));
+                    }
+                    Ok(StartBlockResult::Running {
+                        label: primary_label,
+                        address: entry_addr,
+                        hex,
+                        handle,
+                    })
+                }
+            }
+        }
+    }
+
+    /// Assemble and either store (function ending in `ret`) or store + execute a multi-line `.text` block.
+    pub fn run_text_block(&mut self, lines: &[String]) -> Result<BlockResult, Error> {
+        let source = join_block_lines(lines);
+        let primary_label = leading_label_name(lines);
+        let is_function = primary_label.is_some() && block_ends_with_ret(lines);
+
+        let entry_offset = self.text_cursor;
+        let entry_addr = self.code_address();
+        let encoded = self.asm(source, entry_addr)?;
+        let hex = encoded.to_string();
+
+        if is_function {
+            let name = primary_label.unwrap();
+            let len = encoded.bytes.len();
+            if let Err(err) = self.write_code_at(entry_offset, &encoded.bytes) {
+                return Ok(BlockResult::Executed {
+                    label: Some(name),
+                    address: entry_addr,
+                    hex,
+                    exec_error: Some(err),
+                });
+            }
+            self.statics
+                .define_text_label(name.clone(), entry_addr, len);
+            self.text_cursor = (entry_offset + len + 15) & !15;
+            Ok(BlockResult::DefinedFunction {
+                name,
+                address: entry_addr,
+                bytes_len: len,
+                hex,
+            })
+        } else {
+            let len = encoded.bytes.len();
+            let exec_error = self.execute_instruction(encoded.bytes).err();
+            if let Some(ref name) = primary_label {
+                self.statics
+                    .define_text_label(name.clone(), entry_addr, len);
+                self.text_cursor = (entry_offset + len + 1 + 15) & !15;
+            }
+            Ok(BlockResult::Executed {
+                label: primary_label,
+                address: entry_addr,
+                hex,
+                exec_error,
+            })
         }
     }
 
@@ -869,5 +1315,272 @@ mod tests {
             Machine::new_from_arch_with_backend("x32", Backend::Native),
             Err(MachineError::Unsupported)
         ));
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_nasm_rodata_bss_utf16_and_readonly_protection() {
+        let mut m =
+            Machine::new_from_arch_with_backend("x64", Backend::Native).expect("init native");
+
+        m.apply_directive("section .rdata").unwrap();
+        m.apply_directive(r#"msg db `Hello, world!\n\0`"#).unwrap();
+        m.apply_directive("msg_len equ $ - msg - 1").unwrap();
+        let wmsg = m.apply_directive(r#"wmsg dw __utf16__(`Hi\0`)"#).unwrap();
+        let wmsg_addr = match wmsg {
+            DirectiveOutcome::AllocatedData { address, .. } => address,
+            _ => panic!("expected AllocatedData"),
+        };
+        assert_eq!(m.read_mem(wmsg_addr, 6).unwrap(), b"H\0i\0\0\0");
+
+        m.apply_directive("section .bss").unwrap();
+        let bss = m.apply_directive("written resq 1").unwrap();
+        let written_addr = match bss {
+            DirectiveOutcome::ReservedBss { address, .. } => address,
+            _ => panic!("expected ReservedBss"),
+        };
+
+        m.apply_directive("section .text").unwrap();
+        let cmd = "sub rsp, 40; mov ecx, -11; call GetStdHandle; mov rcx, rax; lea rdx, [rel msg]; mov r8d, msg_len; lea r9, [rel written]; mov qword ptr [rsp+32], NULL; call WriteFile; add rsp, 40";
+        let encoded = m.asm(cmd.to_string(), m.code_address()).expect("assemble");
+        m.execute_instruction(encoded.bytes).expect("execute");
+
+        assert_eq!(m.drain_child_output(), b"Hello, world!\n");
+        let written_bytes = m.read_mem(written_addr, 4).unwrap();
+        assert_eq!(u32::from_le_bytes(written_bytes.try_into().unwrap()), 14);
+
+        // Verify .rdata is genuinely PAGE_READONLY (writing triggers ACCESS_VIOLATION 0xc0000005)
+        let bad = m
+            .asm("mov byte ptr [rel msg], 0x41".to_string(), m.code_address())
+            .expect("assemble ro write");
+        let err = m
+            .execute_instruction(bad.bytes)
+            .expect_err("write to .rdata must fault");
+        assert!(
+            err.contains("c0000005"),
+            "expected ACCESS_VIOLATION (0xc0000005), got: {}",
+            err
+        );
+
+        // Verify child recovers cleanly after the fault
+        let ok_insn = m
+            .asm("mov rax, 0x42".to_string(), m.code_address())
+            .expect("assemble recovery");
+        m.execute_instruction(ok_insn.bytes).expect("recover");
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 0x42);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_python_style_functions_loops_and_forward_jumps() {
+        let mut m =
+            Machine::new_from_arch_with_backend("x64", Backend::Native).expect("init native");
+
+        // 1. Function block ending with `ret`: stored in .text, not executed yet
+        let def_res = m
+            .run_text_block(&[
+                "add_two:".to_string(),
+                "add rax, 2".to_string(),
+                "ret".to_string(),
+            ])
+            .expect("define add_two");
+        assert!(matches!(
+            def_res,
+            BlockResult::DefinedFunction { ref name, .. } if name == "add_two"
+        ));
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 0);
+
+        // Call `add_two` twice from subsequent instructions
+        for insn in ["mov rax, 10", "call add_two", "call add_two"] {
+            let enc = m.asm(insn.to_string(), m.code_address()).expect("assemble");
+            m.execute_instruction(enc.bytes).expect("exec");
+        }
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 14);
+
+        // 2. Loop block (no `ret`): runs immediately
+        let setup = m
+            .asm("mov rcx, 5; xor rax, rax".to_string(), m.code_address())
+            .expect("setup");
+        m.execute_instruction(setup.bytes).expect("exec setup");
+        let loop_res = m
+            .run_text_block(&[
+                "loop_start:".to_string(),
+                "add rax, rcx".to_string(),
+                "dec rcx".to_string(),
+                "jnz loop_start".to_string(),
+            ])
+            .expect("run loop");
+        assert!(matches!(
+            loop_res,
+            BlockResult::Executed {
+                exec_error: None,
+                ..
+            }
+        ));
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 15);
+        assert_eq!(m.reg_read_by_name("rcx").unwrap(), 0);
+
+        // 3. Forward jump block using `\` continuation
+        let fwd_res = m
+            .run_text_block(&[
+                "cmp rax, 15 \\".to_string(),
+                "je is_fifteen".to_string(),
+                "mov rbx, 1".to_string(),
+                "jmp done".to_string(),
+                "is_fifteen:".to_string(),
+                "mov rbx, 99".to_string(),
+                "done:".to_string(),
+                "nop".to_string(),
+            ])
+            .expect("run forward jump");
+        assert!(matches!(
+            fwd_res,
+            BlockResult::Executed {
+                exec_error: None,
+                ..
+            }
+        ));
+        assert_eq!(m.reg_read_by_name("rbx").unwrap(), 99);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_stdin_readfile_and_echo() {
+        let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+            .expect("spawn native win64 child");
+
+        m.apply_directive("section .bss").unwrap();
+        let buf_addr = match m.apply_directive("buf resb 64").unwrap() {
+            DirectiveOutcome::ReservedBss { address, .. } => address,
+            other => panic!("unexpected outcome: {:?}", other),
+        };
+        m.apply_directive("nread resq 1").unwrap();
+        m.apply_directive("nwritten resq 1").unwrap();
+        m.apply_directive("section .text").unwrap();
+
+        let payload = b"Halo dari stdin!\n";
+        let queued = m.write_child_stdin(payload).expect("write child stdin");
+        assert_eq!(queued, payload.len());
+
+        let script = [
+            "sub rsp, 40",
+            "mov ecx, -10",
+            "call GetStdHandle",
+            "mov rcx, rax",
+            "lea rdx, [rel buf]",
+            "mov r8d, 64",
+            "lea r9, [rel nread]",
+            "mov qword ptr [rsp+32], NULL",
+            "call ReadFile",
+            "mov r12, rax",
+            "mov ecx, -11",
+            "call GetStdHandle",
+            "mov rcx, rax",
+            "lea rdx, [rel buf]",
+            "lea rax, [rel nread]",
+            "mov r8d, dword ptr [rax]",
+            "mov r13d, r8d",
+            "lea r9, [rel nwritten]",
+            "mov qword ptr [rsp+32], NULL",
+            "call WriteFile",
+            "add rsp, 40",
+        ];
+        for insn in script {
+            let enc = m.asm(insn.to_string(), m.code_address()).expect("assemble");
+            m.execute_instruction(enc.bytes).expect("exec");
+        }
+
+        assert_eq!(m.reg_read_by_name("r12").unwrap(), 1);
+        assert_eq!(m.reg_read_by_name("r13").unwrap() as usize, payload.len());
+        let mem = m.read_mem(buf_addr, payload.len()).expect("read buf");
+        assert_eq!(mem, payload);
+        let out = m.drain_child_output();
+        assert_eq!(out, payload);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_async_poll_live_stdin_and_interrupt() {
+        let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+            .expect("spawn native win64 child");
+
+        m.apply_directive("section .bss").unwrap();
+        let buf_addr = match m.apply_directive("buf resb 64").unwrap() {
+            DirectiveOutcome::ReservedBss { address, .. } => address,
+            other => panic!("unexpected outcome: {:?}", other),
+        };
+        m.apply_directive("nread resq 1").unwrap();
+        m.apply_directive("section .text").unwrap();
+
+        // Set up ReadFile(STD_INPUT_HANDLE, buf, 64, &nread, NULL) WITHOUT pre-queuing stdin
+        for insn in [
+            "sub rsp, 40",
+            "mov ecx, -10",
+            "call GetStdHandle",
+            "mov rcx, rax",
+            "lea rdx, [rel buf]",
+            "mov r8d, 64",
+            "lea r9, [rel nread]",
+            "mov qword ptr [rsp+32], NULL",
+        ] {
+            let enc = m.asm(insn.to_string(), m.code_address()).expect("assemble");
+            m.execute_instruction(enc.bytes).expect("exec setup");
+        }
+
+        // Start `call ReadFile` asynchronously -> child blocks waiting for live stdin!
+        let call_read = m
+            .asm("call ReadFile".to_string(), m.code_address())
+            .expect("assemble ReadFile");
+        let handle = match m.start_execute_instruction(call_read.bytes) {
+            StartExecResult::Running(h) => h,
+            StartExecResult::Immediate(res) => {
+                panic!(
+                    "expected ReadFile to block waiting for stdin, got {:?}",
+                    res
+                )
+            }
+        };
+        assert_eq!(m.poll_execution(&handle, 10), ExecPoll::Running);
+
+        // Now send live stdin while child is blocked inside ReadFile!
+        let live_input = b"Live input!\n";
+        m.write_child_stdin(live_input).expect("send live stdin");
+        let mut finished = None;
+        for _ in 0..50 {
+            if let ExecPoll::Finished(res) = m.poll_execution(&handle, 20) {
+                finished = Some(res);
+                break;
+            }
+        }
+        assert_eq!(finished, Some(Ok(())));
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 1);
+        assert_eq!(
+            m.read_mem(buf_addr, live_input.len()).expect("read buf"),
+            live_input
+        );
+
+        let cleanup = m
+            .asm("add rsp, 40".to_string(), m.code_address())
+            .expect("assemble cleanup");
+        m.execute_instruction(cleanup.bytes).expect("cleanup");
+
+        // Test live Ctrl-C interrupt on an infinite loop + recovery
+        let loop_handle = match m
+            .start_text_block(&["inf_loop:".to_string(), "jmp inf_loop".to_string()])
+            .expect("start inf_loop")
+        {
+            StartBlockResult::Running { handle, .. } => handle,
+            _ => panic!("expected infinite loop to stay Running"),
+        };
+        assert_eq!(m.poll_execution(&loop_handle, 10), ExecPoll::Running);
+        m.interrupt_execution(&loop_handle);
+
+        // Verify child recovers cleanly after interrupt
+        let recover = m
+            .asm("mov rax, 42".to_string(), m.code_address())
+            .expect("assemble recovery");
+        m.execute_instruction(recover.bytes)
+            .expect("execute after interrupt");
+        assert_eq!(m.reg_read_by_name("rax").unwrap(), 42);
     }
 }

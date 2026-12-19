@@ -1,4 +1,12 @@
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::collections::VecDeque;
 use std::io;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::sync::{Arc, Mutex};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::thread;
+#[cfg(not(all(windows, target_arch = "x86_64")))]
+use std::time::Duration;
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::Frame;
@@ -7,12 +15,20 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::engine::machine::{Machine, RegisterSnapshot, StackSnapshot};
+use crate::engine::machine::{
+    ExecPoll, Machine, RegisterSnapshot, RunningExecution, StackSnapshot, StartBlockResult,
+    StartExecResult,
+};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use crate::engine::native_win::IocpEvent;
+use crate::engine::statics::{
+    BlockLineAction, DirectiveOutcome, PendingBlock, SectionKind, SectionLineAction, SectionScope,
+    parse_stdin_command, starts_multiline_block,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LogKind {
     Command,
-    Stdout,
     Info,
     Error,
 }
@@ -23,14 +39,31 @@ struct LogLine {
     text: String,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConsoleKind {
+    Output,
+    Input,
+}
+
+#[derive(Clone, Debug)]
+struct ConsoleLine {
+    kind: ConsoleKind,
+    text: String,
+}
+
 struct TuiApp {
     syntax_label: String,
     regs: RegisterSnapshot,
     stack: StackSnapshot,
     logs: Vec<LogLine>,
     log_scroll_from_bottom: usize,
+    console_lines: Vec<ConsoleLine>,
     input: String,
     cursor: usize,
+    pending_block: Option<PendingBlock>,
+    section_scope: Option<SectionScope>,
+    active_run: Option<RunningExecution>,
+    queued_replay: Option<String>,
     history: Vec<String>,
     history_idx: Option<usize>,
     saved_draft: String,
@@ -66,8 +99,13 @@ impl TuiApp {
             stack,
             logs,
             log_scroll_from_bottom: 0,
+            console_lines: Vec::new(),
             input: String::new(),
             cursor: 0,
+            pending_block: None,
+            section_scope: None,
+            active_run: None,
+            queued_replay: None,
             history: Vec::new(),
             history_idx: None,
             saved_draft: String::new(),
@@ -87,6 +125,17 @@ impl TuiApp {
         self.log_scroll_from_bottom = 0;
     }
 
+    fn push_console(&mut self, kind: ConsoleKind, text: impl Into<String>) {
+        self.console_lines.push(ConsoleLine {
+            kind,
+            text: text.into(),
+        });
+        if self.console_lines.len() > 2000 {
+            let overflow = self.console_lines.len() - 2000;
+            self.console_lines.drain(0..overflow);
+        }
+    }
+
     fn handle_key(&mut self, key: KeyEvent, machine: &mut Machine<'_>) {
         // Ignore key release/repeat on Windows so characters are not duplicated.
         if key.kind == KeyEventKind::Release {
@@ -94,8 +143,54 @@ impl TuiApp {
         }
 
         match (key.code, key.modifiers) {
-            (KeyCode::Char('c'), KeyModifiers::CONTROL)
-            | (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+            (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
+                if let Some(handle) = self.active_run.take() {
+                    machine.interrupt_execution(&handle);
+                    self.drain_and_log_stdout(machine);
+                    self.push_log(LogKind::Error, "[execution interrupted (Ctrl-C)]");
+                    self.regs = machine.capture_registers();
+                    self.stack = machine.capture_stack(8);
+                    self.queued_replay = None;
+                    self.input.clear();
+                    self.cursor = 0;
+                } else if self.pending_block.is_some() {
+                    self.pending_block = None;
+                    self.input.clear();
+                    self.cursor = 0;
+                    self.push_log(LogKind::Info, "[block cancelled]");
+                } else {
+                    self.should_quit = true;
+                }
+            }
+            (KeyCode::Esc, _) if self.active_run.is_some() => {
+                if let Some(handle) = self.active_run.take() {
+                    machine.interrupt_execution(&handle);
+                    self.drain_and_log_stdout(machine);
+                    self.push_log(LogKind::Error, "[execution interrupted (Esc)]");
+                    self.regs = machine.capture_registers();
+                    self.stack = machine.capture_stack(8);
+                    self.queued_replay = None;
+                    self.input.clear();
+                    self.cursor = 0;
+                }
+            }
+            (KeyCode::Esc, _) if self.pending_block.is_some() => {
+                self.pending_block = None;
+                self.input.clear();
+                self.cursor = 0;
+                self.push_log(LogKind::Info, "[block cancelled]");
+            }
+            (KeyCode::Esc, _) if self.section_scope.is_some() => {
+                self.section_scope = None;
+                machine.statics.set_active_section(SectionKind::Text);
+                self.input.clear();
+                self.cursor = 0;
+                self.push_log(LogKind::Info, "[section] active section -> .text");
+            }
+            (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
+                if let Some(handle) = self.active_run.take() {
+                    machine.interrupt_execution(&handle);
+                }
                 self.should_quit = true;
             }
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
@@ -108,13 +203,37 @@ impl TuiApp {
                 self.cursor = 0;
                 self.history_idx = None;
                 self.saved_draft.clear();
-                self.submit_line(line, machine);
+                if self.active_run.is_some() {
+                    self.send_live_stdin(line, machine);
+                } else {
+                    self.submit_line(line, machine);
+                }
+            }
+            (KeyCode::Tab, _) => {
+                self.input.insert_str(self.cursor, "    ");
+                self.cursor += 4;
+                self.history_idx = None;
+            }
+            (KeyCode::BackTab, _) => {
+                let leading_spaces = self.input.bytes().take_while(|&b| b == b' ').count();
+                let remove = leading_spaces.min(4);
+                if remove > 0 {
+                    self.input.drain(0..remove);
+                    self.cursor = self.cursor.saturating_sub(remove);
+                }
             }
             (KeyCode::Backspace, _) => {
                 if self.cursor > 0 {
-                    let prev = prev_char_boundary(&self.input, self.cursor);
-                    self.input.drain(prev..self.cursor);
-                    self.cursor = prev;
+                    if self.input[..self.cursor].bytes().all(|b| b == b' ') {
+                        let remove = ((self.cursor - 1) % 4) + 1;
+                        let start = self.cursor - remove;
+                        self.input.drain(start..self.cursor);
+                        self.cursor = start;
+                    } else {
+                        let prev = prev_char_boundary(&self.input, self.cursor);
+                        self.input.drain(prev..self.cursor);
+                        self.cursor = prev;
+                    }
                 }
             }
             (KeyCode::Delete, _) => {
@@ -198,12 +317,97 @@ impl TuiApp {
 
     fn submit_line(&mut self, line: String, machine: &mut Machine<'_>) {
         let trimmed = line.trim();
-        if trimmed.is_empty() {
+
+        // Strict Python-style indentation continuation mode (`...`).
+        if let Some(mut block) = self.pending_block.take() {
+            match block.feed_line(&line) {
+                BlockLineAction::Continue { next_indent } => {
+                    if !trimmed.starts_with(';')
+                        && self.history.last().is_none_or(|last| last != trimmed)
+                    {
+                        self.history.push(trimmed.to_string());
+                    }
+                    self.push_log(LogKind::Command, format!("... {}", line.trim_end()));
+                    self.pending_block = Some(block);
+                    self.input = " ".repeat(next_indent);
+                    self.cursor = self.input.len();
+                }
+                BlockLineAction::Finish(block_lines) => {
+                    self.finish_block(block_lines, machine);
+                }
+                BlockLineAction::FinishAndReplay(block_lines) => {
+                    self.finish_block(block_lines, machine);
+                    if self.active_run.is_some() {
+                        self.queued_replay = Some(line);
+                    } else {
+                        self.submit_line(line, machine);
+                    }
+                }
+                BlockLineAction::IndentationError(msg) => {
+                    self.push_log(LogKind::Error, format!("IndentationError: {}", msg));
+                }
+            }
+            return;
+        }
+
+        // Non-`.text` indented section scope: blank line or dedent automatically returns to `.text`.
+        let mut section_next_indent: Option<usize> = None;
+        if let Some(mut scope) = self.section_scope.take() {
+            match scope.check_line(&line) {
+                SectionLineAction::Stay { next_indent } => {
+                    self.section_scope = Some(scope);
+                    section_next_indent = Some(next_indent);
+                }
+                SectionLineAction::StayFlat => {
+                    self.section_scope = Some(scope);
+                }
+                SectionLineAction::ExitToText => {
+                    machine.statics.set_active_section(SectionKind::Text);
+                    self.push_log(LogKind::Info, "[section] active section -> .text");
+                    return;
+                }
+                SectionLineAction::ExitToTextAndReplay => {
+                    machine.statics.set_active_section(SectionKind::Text);
+                    self.push_log(LogKind::Info, "[section] active section -> .text");
+                }
+            }
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with(';') {
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
             return;
         }
 
         if self.history.last().is_none_or(|last| last != trimmed) {
             self.history.push(trimmed.to_string());
+        }
+
+        if let Some(stdin_res) = parse_stdin_command(trimmed) {
+            self.push_log(LogKind::Command, format!(">> {}", trimmed));
+            match stdin_res {
+                Ok(bytes) => match machine.write_child_stdin(&bytes) {
+                    Ok(n) => {
+                        self.push_log(
+                            LogKind::Info,
+                            format!("[stdin] queued {} bytes ({})", n, hex::encode(&bytes)),
+                        );
+                        let text = String::from_utf8_lossy(&bytes).replace('\0', "");
+                        for s in text.lines() {
+                            self.push_console(ConsoleKind::Input, format!("> {}", s));
+                        }
+                    }
+                    Err(e) => self.push_log(LogKind::Error, format!("stdin error: {:?}", e)),
+                },
+                Err(err) => self.push_log(LogKind::Error, format!("stdin syntax error: {}", err)),
+            }
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
         }
 
         match trimmed {
@@ -213,7 +417,23 @@ impl TuiApp {
             }
             ":clear" => {
                 self.logs.clear();
+                self.console_lines.clear();
                 self.log_scroll_from_bottom = 0;
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            ":statics" | ":sections" => {
+                self.push_log(LogKind::Info, "--- Static Sections & Symbols ---");
+                for entry in machine.format_statics() {
+                    self.push_log(LogKind::Info, entry);
+                }
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
                 return;
             }
             #[cfg(all(windows, target_arch = "x86_64"))]
@@ -236,32 +456,263 @@ impl TuiApp {
                         );
                     }
                 }
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
                 return;
             }
             _ => {}
         }
 
+        // Start strict Python-style indented block when a `.text` line ends with `:` or `\`.
+        if machine.statics.active_section() == SectionKind::Text && starts_multiline_block(trimmed)
+        {
+            self.push_log(LogKind::Command, format!(">> {}", line.trim_end()));
+            let (block, next_indent) = PendingBlock::start(&line);
+            self.pending_block = Some(block);
+            self.input = " ".repeat(next_indent);
+            self.cursor = self.input.len();
+            return;
+        }
+
+        match machine.apply_directive(trimmed) {
+            Ok(DirectiveOutcome::NotDirective) => {}
+            Ok(DirectiveOutcome::SectionChanged(sec)) => {
+                self.push_log(
+                    LogKind::Info,
+                    format!("[section] active section -> {}", sec.label()),
+                );
+                if sec == SectionKind::Text {
+                    self.section_scope = None;
+                } else {
+                    let (scope, next_indent) = SectionScope::start(&line);
+                    self.section_scope = Some(scope);
+                    self.input = " ".repeat(next_indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            Ok(DirectiveOutcome::DefinedConst { name, value }) => {
+                self.push_log(
+                    LogKind::Info,
+                    format!("[equ] {} = {} (0x{:x})", name, value, value as u64),
+                );
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            Ok(DirectiveOutcome::AllocatedData {
+                section,
+                name,
+                address,
+                bytes,
+            }) => {
+                let sym = name.as_deref().unwrap_or("<anon>");
+                self.push_log(
+                    LogKind::Info,
+                    format!(
+                        "[{}] {} @ 0x{:016x} ({} bytes: {})",
+                        section.label(),
+                        sym,
+                        address,
+                        bytes.len(),
+                        hex::encode(&bytes)
+                    ),
+                );
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            Ok(DirectiveOutcome::ReservedBss {
+                name,
+                address,
+                size,
+            }) => {
+                let sym = name.as_deref().unwrap_or("<anon>");
+                self.push_log(
+                    LogKind::Info,
+                    format!(
+                        "[.bss] {} @ 0x{:016x} ({} bytes zeroed)",
+                        sym, address, size
+                    ),
+                );
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            Err(err) => {
+                self.push_log(LogKind::Error, format!("directive error: {}", err));
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+        }
+
+        if machine.statics.active_section() != SectionKind::Text {
+            self.push_log(
+                LogKind::Error,
+                format!(
+                    "section error: cannot execute instructions in {} (only .text is executable); dedent or switch to section .text",
+                    machine.statics.active_section().label()
+                ),
+            );
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         match machine.asm(trimmed.to_string(), machine.code_address()) {
             Ok(encoded) => {
                 self.push_log(LogKind::Command, format!(">> {}  [{}]", trimmed, encoded));
-                if let Err(err) = machine.execute_instruction(encoded.bytes) {
-                    self.push_log(LogKind::Error, format!("execution error: {}", err));
-                }
-                let out = machine.drain_child_output();
-                if !out.is_empty() {
-                    let text = String::from_utf8_lossy(&out).replace('\0', "");
-                    for out_line in text.lines() {
-                        self.push_log(LogKind::Stdout, format!("[stdout] {}", out_line));
+                match machine.start_execute_instruction(encoded.bytes) {
+                    StartExecResult::Immediate(res) => {
+                        if let Err(err) = res {
+                            self.push_log(LogKind::Error, format!("execution error: {}", err));
+                        }
+                        self.drain_and_log_stdout(machine);
+                        self.regs = machine.capture_registers();
+                        self.stack = machine.capture_stack(8);
+                    }
+                    StartExecResult::Running(handle) => {
+                        self.drain_and_log_stdout(machine);
+                        self.active_run = Some(handle);
                     }
                 }
-                self.regs = machine.capture_registers();
-                self.stack = machine.capture_stack(8);
             }
             Err(e) => {
                 self.push_log(
                     LogKind::Error,
                     format!("assemble error ({}): {:?}", trimmed, e),
                 );
+            }
+        }
+    }
+
+    fn log_stdout_bytes(&mut self, out: &[u8]) {
+        if !out.is_empty() {
+            let text = String::from_utf8_lossy(out).replace('\0', "");
+            for out_line in text.lines() {
+                self.push_console(ConsoleKind::Output, out_line);
+            }
+        }
+    }
+
+    fn drain_and_log_stdout(&mut self, machine: &mut Machine<'_>) {
+        let out = machine.drain_child_output();
+        self.log_stdout_bytes(&out);
+    }
+
+    fn on_async_exec_finished(&mut self, res: Result<(), String>, machine: &mut Machine<'_>) {
+        if let Some(handle) = self.active_run.take() {
+            machine.commit_running_label(&handle);
+        }
+        if let Err(err) = res {
+            self.push_log(LogKind::Error, format!("execution error: {}", err));
+        }
+        self.drain_and_log_stdout(machine);
+        self.regs = machine.capture_registers();
+        self.stack = machine.capture_stack(8);
+        if let Some(replay) = self.queued_replay.take() {
+            self.submit_line(replay, machine);
+        }
+    }
+
+    fn send_live_stdin(&mut self, line: String, machine: &mut Machine<'_>) {
+        let mut bytes = line.as_bytes().to_vec();
+        bytes.push(b'\n');
+        match machine.write_child_stdin(&bytes) {
+            Ok(_) => {
+                self.push_console(ConsoleKind::Input, format!("> {}", line));
+            }
+            Err(err) => {
+                self.push_log(LogKind::Error, format!("stdin error: {:?}", err));
+            }
+        }
+        self.poll_active_run(machine, 20);
+    }
+
+    fn poll_active_run(&mut self, machine: &mut Machine<'_>, wait_ms: u32) {
+        self.drain_and_log_stdout(machine);
+        let Some(handle) = self.active_run.clone() else {
+            return;
+        };
+        match machine.poll_execution(&handle, wait_ms) {
+            ExecPoll::Running => {
+                self.drain_and_log_stdout(machine);
+            }
+            ExecPoll::Finished(res) => {
+                self.on_async_exec_finished(res, machine);
+            }
+        }
+    }
+
+    fn finish_block(&mut self, lines: Vec<String>, machine: &mut Machine<'_>) {
+        match machine.start_text_block(&lines) {
+            Ok(StartBlockResult::DefinedFunction {
+                name,
+                address,
+                bytes_len,
+                hex,
+            }) => {
+                self.push_log(
+                    LogKind::Info,
+                    format!(
+                        "[.text] defined function '{}' @ 0x{:016x} ({} bytes: {})",
+                        name, address, bytes_len, hex
+                    ),
+                );
+            }
+            Ok(StartBlockResult::Immediate {
+                label,
+                address,
+                hex,
+                exec_error,
+            }) => {
+                if let Some(name) = label {
+                    self.push_log(
+                        LogKind::Info,
+                        format!("[.text] {} @ 0x{:016x} [{}]", name, address, hex),
+                    );
+                } else {
+                    self.push_log(LogKind::Info, format!("[block] [{}]", hex));
+                }
+                if let Some(err) = exec_error {
+                    self.push_log(LogKind::Error, format!("execution error: {}", err));
+                }
+                self.drain_and_log_stdout(machine);
+                self.regs = machine.capture_registers();
+                self.stack = machine.capture_stack(8);
+            }
+            Ok(StartBlockResult::Running {
+                label,
+                address,
+                hex,
+                handle,
+            }) => {
+                if let Some(name) = label {
+                    self.push_log(
+                        LogKind::Info,
+                        format!("[.text] {} @ 0x{:016x} [{}]", name, address, hex),
+                    );
+                } else {
+                    self.push_log(LogKind::Info, format!("[block] [{}]", hex));
+                }
+                self.drain_and_log_stdout(machine);
+                self.active_run = Some(handle);
+            }
+            Err(e) => {
+                self.push_log(LogKind::Error, format!("assemble block error: {:?}", e));
             }
         }
     }
@@ -393,17 +844,25 @@ impl TuiApp {
             ));
         frame.render_widget(stack_widget, middle[0]);
 
-        // 3b. Log / Output panel (auto-scrolls to bottom by exact wrapped visual lines)
-        let log_inner_width = middle[1].width.saturating_sub(2).max(1) as usize;
-        let log_inner_height = middle[1].height.saturating_sub(2) as usize;
+        // 3b. Right side split vertically: Log (top) + small Stdout panel (bottom)
+        let stdout_height = if middle[1].height >= 9 {
+            (middle[1].height / 3).clamp(4, 7)
+        } else {
+            (middle[1].height / 2).max(3)
+        };
+        let right_panels = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Min(3), Constraint::Length(stdout_height)])
+            .split(middle[1]);
+
+        // Log panel (commands, info, errors; auto-scrolls to bottom by exact wrapped visual lines)
+        let log_inner_width = right_panels[0].width.saturating_sub(2).max(1) as usize;
+        let log_inner_height = right_panels[0].height.saturating_sub(2) as usize;
 
         let mut wrapped_lines: Vec<Line<'_>> = Vec::new();
         for entry in &self.logs {
             let style = match entry.kind {
                 LogKind::Command => Style::default().fg(Color::White),
-                LogKind::Stdout => Style::default()
-                    .fg(Color::LightGreen)
-                    .add_modifier(Modifier::BOLD),
                 LogKind::Info => Style::default().fg(Color::DarkGray),
                 LogKind::Error => Style::default().fg(Color::LightRed),
             };
@@ -417,26 +876,101 @@ impl TuiApp {
         let end_idx = (top_idx + log_inner_height).min(total_visual_lines);
 
         let visible_lines = wrapped_lines[top_idx..end_idx].to_vec();
-        let log_widget = Paragraph::new(visible_lines).block(
-            Block::default().borders(Borders::ALL).title(Span::styled(
-                " Output / Log (PgUp/PgDn) ",
-                Style::default().fg(Color::Green),
-            )),
-        );
-        frame.render_widget(log_widget, middle[1]);
+        let log_widget =
+            Paragraph::new(visible_lines).block(Block::default().borders(Borders::ALL).title(
+                Span::styled(" Log (PgUp/PgDn) ", Style::default().fg(Color::Cyan)),
+            ));
+        frame.render_widget(log_widget, right_panels[0]);
+
+        // Dedicated small Console panel (stdin/stdout/stderr) below Log
+        let is_running = self.active_run.is_some();
+        let console_inner_width = right_panels[1].width.saturating_sub(2).max(1) as usize;
+        let console_inner_height = right_panels[1].height.saturating_sub(2) as usize;
+        let output_style = Style::default()
+            .fg(Color::LightGreen)
+            .add_modifier(Modifier::BOLD);
+        let input_style = Style::default().fg(Color::LightYellow);
+        let mut wrapped_console: Vec<Line<'_>> = Vec::new();
+        for entry in &self.console_lines {
+            let style = match entry.kind {
+                ConsoleKind::Output => output_style,
+                ConsoleKind::Input => input_style,
+            };
+            for chunk in wrap_text(&entry.text, console_inner_width) {
+                wrapped_console.push(Line::from(Span::styled(chunk, style)));
+            }
+        }
+        let console_total = wrapped_console.len();
+        let console_start = console_total.saturating_sub(console_inner_height);
+        let (console_title, console_border_style) = if is_running {
+            (
+                Span::styled(
+                    " Console ",
+                    Style::default()
+                        .fg(Color::LightYellow)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Style::default().fg(Color::LightYellow),
+            )
+        } else {
+            (
+                Span::styled(" Console ", Style::default().fg(Color::Green)),
+                Style::default(),
+            )
+        };
+        let console_widget = Paragraph::new(wrapped_console[console_start..console_total].to_vec())
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(console_border_style)
+                    .title(console_title),
+            );
+        frame.render_widget(console_widget, right_panels[1]);
 
         // 4. Input bar
-        let help_hint = if cfg!(all(windows, target_arch = "x86_64")) {
-            " Enter: run | Up/Down: history | :exports | :clear | Ctrl-C/:q: quit "
+        let help_hint = if is_running {
+            " Child running — type stdin & press Enter to send | Ctrl-C/Esc: interrupt "
+        } else if self.pending_block.is_some() {
+            " Tab/Shift-Tab: indent | Empty Enter or dedent: finish | Ctrl-C/Esc: cancel "
+        } else if self.section_scope.is_some() {
+            " Tab/Shift-Tab: indent | Empty Enter, dedent, or Esc: return to .text "
+        } else if cfg!(all(windows, target_arch = "x86_64")) {
+            " Enter: run | :stdin <txt> | :exports | :statics | :clear | Ctrl-C/:q: quit "
         } else {
-            " Enter: run | Up/Down: history | :clear | Ctrl-C/:q: quit "
+            " Enter: run | :stdin <txt> | :statics | :clear | Ctrl-C/:q: quit "
         };
-        let prompt_prefix = ">> ";
+        let active_sec = machine.statics.active_section();
+        let prompt_prefix = if is_running {
+            "[stdin] > ".to_string()
+        } else if self.pending_block.is_some() {
+            "... ".to_string()
+        } else if active_sec == SectionKind::Text {
+            ">> ".to_string()
+        } else if self.section_scope.is_some() {
+            format!("[{}] ... ", active_sec.label())
+        } else {
+            format!("[{}] >> ", active_sec.label())
+        };
+        let prompt_color = if is_running {
+            Color::LightYellow
+        } else {
+            Color::LightRed
+        };
+        let input_title = if is_running {
+            Span::styled(
+                " Stdin (child running) ",
+                Style::default()
+                    .fg(Color::LightYellow)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw(" Assembly ")
+        };
         let input_line = Line::from(vec![
             Span::styled(
-                prompt_prefix,
+                prompt_prefix.as_str(),
                 Style::default()
-                    .fg(Color::LightRed)
+                    .fg(prompt_color)
                     .add_modifier(Modifier::BOLD),
             ),
             Span::raw(self.input.as_str()),
@@ -444,7 +978,7 @@ impl TuiApp {
         let input_widget = Paragraph::new(input_line).block(
             Block::default()
                 .borders(Borders::ALL)
-                .title(" Assembly ")
+                .title(input_title)
                 .title_bottom(Line::from(Span::styled(
                     help_hint,
                     Style::default().fg(Color::DarkGray),
@@ -463,9 +997,73 @@ impl TuiApp {
 
 pub fn run_tui(machine: &mut Machine<'_>, syntax_label: String) -> io::Result<()> {
     let mut app = TuiApp::new(machine, syntax_label);
+
+    // Windows Native Proactor mode: zero-polling IOCP event loop (GetQueuedCompletionStatus(INFINITE)).
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(notifier) = machine.iocp_notifier() {
+        let input_queue: Arc<Mutex<VecDeque<KeyEvent>>> = Arc::new(Mutex::new(VecDeque::new()));
+        let tx_queue = Arc::clone(&input_queue);
+        let _input_thread = thread::Builder::new()
+            .name("tui-console-input".to_string())
+            .spawn(move || {
+                while let Ok(ev) = event::read() {
+                    if let Event::Key(key) = ev {
+                        if let Ok(mut q) = tx_queue.lock() {
+                            q.push_back(key);
+                        }
+                        notifier.notify();
+                    }
+                }
+            });
+
+        return ratatui::run(|terminal| {
+            loop {
+                terminal.draw(|frame| app.draw(frame, machine))?;
+                if app.should_quit {
+                    break Ok(());
+                }
+                match machine.wait_iocp_event(u32::MAX) {
+                    Some(IocpEvent::Stdout(bytes)) => {
+                        app.log_stdout_bytes(&bytes);
+                    }
+                    Some(IocpEvent::ExecDone(res)) => {
+                        app.on_async_exec_finished(res, machine);
+                    }
+                    Some(IocpEvent::UserWakeup) => loop {
+                        let next_key = input_queue.lock().ok().and_then(|mut q| q.pop_front());
+                        let Some(key) = next_key else {
+                            break;
+                        };
+                        app.handle_key(key, machine);
+                        if app.should_quit {
+                            break;
+                        }
+                    },
+                    None => {}
+                }
+                if app.should_quit {
+                    break Ok(());
+                }
+            }
+        });
+    }
+
+    // Unicorn (synchronous) or Linux Native event loop.
     ratatui::run(|terminal| {
         loop {
             terminal.draw(|frame| app.draw(frame, machine))?;
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            if app.active_run.is_some() {
+                app.poll_active_run(machine, 20);
+                if event::poll(Duration::from_millis(20))?
+                    && let Event::Key(key) = event::read()?
+                {
+                    app.handle_key(key, machine);
+                }
+            } else if let Event::Key(key) = event::read()? {
+                app.handle_key(key, machine);
+            }
+            #[cfg(all(windows, target_arch = "x86_64"))]
             if let Event::Key(key) = event::read()? {
                 app.handle_key(key, machine);
             }

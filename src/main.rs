@@ -1,6 +1,10 @@
 use std::io::{self, BufRead, IsTerminal, Write};
 
-use crate::engine::machine::{Backend, Machine, MachineError};
+use crate::engine::machine::{Backend, BlockResult, Machine, MachineError};
+use crate::engine::statics::{
+    BlockLineAction, DirectiveOutcome, PendingBlock, SectionKind, SectionLineAction, SectionScope,
+    parse_stdin_command, starts_multiline_block,
+};
 use clap::Parser;
 use keystone::{Error, OptionType, OptionValue};
 use nu_ansi_term::Color::Red;
@@ -84,6 +88,199 @@ fn parse_permission(prot: &str) -> Prot {
     }
 }
 
+fn flush_plain_block(m: &mut Machine<'_>, lines: &[String], stdout: &mut io::Stdout) {
+    match m.run_text_block(lines) {
+        Ok(BlockResult::DefinedFunction {
+            name,
+            address,
+            bytes_len,
+            hex,
+        }) => {
+            println!(
+                "[.text] defined function '{}' @ 0x{:016x} ({} bytes: {})",
+                name, address, bytes_len, hex
+            );
+        }
+        Ok(BlockResult::Executed {
+            label,
+            address,
+            hex,
+            exec_error,
+        }) => {
+            if let Some(name) = label {
+                println!(
+                    "[.text] {} @ 0x{:016x} {} : {}",
+                    name,
+                    address,
+                    Red.paint("hex"),
+                    hex
+                );
+            } else {
+                println!("[block] {} : {}", Red.paint("hex"), hex);
+            }
+            if let Some(err) = exec_error {
+                println!("execution error: {}", err);
+            }
+            let out = m.drain_child_output();
+            if !out.is_empty() {
+                print!("{}", String::from_utf8_lossy(&out));
+                let _ = stdout.flush();
+            }
+            m.print_register();
+            m.print_stack();
+        }
+        Err(e) => println!("failed to assemble block, err: {:?}", e),
+    }
+}
+
+/// Process a single top-level line in the plain REPL. Returns `true` if the REPL should exit.
+fn handle_plain_top_level_line(
+    m: &mut Machine<'_>,
+    line: &str,
+    pending_block: &mut Option<PendingBlock>,
+    section_scope: &mut Option<SectionScope>,
+    stdout: &mut io::Stdout,
+) -> bool {
+    if let Some(mut scope) = section_scope.take() {
+        match scope.check_line(line) {
+            SectionLineAction::Stay { .. } | SectionLineAction::StayFlat => {
+                *section_scope = Some(scope);
+            }
+            SectionLineAction::ExitToText => {
+                m.statics.set_active_section(SectionKind::Text);
+                println!("[section] active section -> .text");
+                return false;
+            }
+            SectionLineAction::ExitToTextAndReplay => {
+                m.statics.set_active_section(SectionKind::Text);
+                println!("[section] active section -> .text");
+            }
+        }
+    }
+
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with(';') {
+        return false;
+    }
+
+    if let Some(stdin_res) = parse_stdin_command(trimmed) {
+        match stdin_res {
+            Ok(bytes) => match m.write_child_stdin(&bytes) {
+                Ok(n) => println!("[stdin] queued {} bytes ({})", n, hex::encode(&bytes)),
+                Err(e) => println!("stdin error: {:?}", e),
+            },
+            Err(err) => println!("stdin syntax error: {}", err),
+        }
+        return false;
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if trimmed == ":exports" {
+        m.print_exports();
+        return false;
+    }
+    if matches!(trimmed, ":statics" | ":sections") {
+        m.print_statics();
+        return false;
+    }
+    if matches!(trimmed, ":q" | ":quit" | ":exit") {
+        return true;
+    }
+
+    if m.statics.active_section() == SectionKind::Text && starts_multiline_block(trimmed) {
+        let (block, _) = PendingBlock::start(line);
+        *pending_block = Some(block);
+        return false;
+    }
+
+    match m.apply_directive(line) {
+        Ok(DirectiveOutcome::NotDirective) => {}
+        Ok(DirectiveOutcome::SectionChanged(sec)) => {
+            println!("[section] active section -> {}", sec.label());
+            if sec == SectionKind::Text {
+                *section_scope = None;
+            } else {
+                *section_scope = Some(SectionScope::start(line).0);
+            }
+            return false;
+        }
+        Ok(DirectiveOutcome::DefinedConst { name, value }) => {
+            println!("[equ] {} = {} (0x{:x})", name, value, value as u64);
+            return false;
+        }
+        Ok(DirectiveOutcome::AllocatedData {
+            section,
+            name,
+            address,
+            bytes,
+        }) => {
+            println!(
+                "[{}] {} @ 0x{:016x} ({} bytes: {})",
+                section.label(),
+                name.as_deref().unwrap_or("<anon>"),
+                address,
+                bytes.len(),
+                hex::encode(&bytes)
+            );
+            return false;
+        }
+        Ok(DirectiveOutcome::ReservedBss {
+            name,
+            address,
+            size,
+        }) => {
+            println!(
+                "[.bss] {} @ 0x{:016x} ({} bytes zeroed)",
+                name.as_deref().unwrap_or("<anon>"),
+                address,
+                size
+            );
+            return false;
+        }
+        Err(err) => {
+            println!("directive error: {}", err);
+            return false;
+        }
+    }
+
+    if m.statics.active_section() != SectionKind::Text {
+        println!(
+            "section error: cannot execute instructions in {} (only .text is executable); dedent or switch to section .text",
+            m.statics.active_section().label()
+        );
+        return false;
+    }
+
+    let result = m.asm(trimmed.to_string(), m.code_address());
+    if trimmed.is_empty() {
+        println!(
+            "failed to assemble, err: {:?}",
+            Err::<Error, MachineError>(MachineError::Unsupported)
+        );
+    }
+    match result {
+        Ok(r) => {
+            println!(
+                "{} : {} {} : {}",
+                Red.paint("mnemonic"),
+                trimmed,
+                Red.paint("hex"),
+                r
+            );
+            m.write_instruction(r.bytes);
+            let out = m.drain_child_output();
+            if !out.is_empty() {
+                print!("{}", String::from_utf8_lossy(&out));
+                let _ = stdout.flush();
+            }
+            m.print_register();
+            m.print_stack();
+        }
+        Err(e) => println!("failed to assemble, err: {:?}", e),
+    }
+    false
+}
+
 fn run_plain_repl(m: &mut Machine<'_>) {
     m.print_machine();
     m.print_register();
@@ -91,52 +288,65 @@ fn run_plain_repl(m: &mut Machine<'_>) {
 
     let stdin = io::stdin();
     let mut stdout = io::stdout();
+    let mut pending_block: Option<PendingBlock> = None;
+    let mut section_scope: Option<SectionScope> = None;
     for line_res in stdin.lock().lines() {
-        let _ = write!(stdout, "{}", Red.paint(">> "));
+        let prompt = if pending_block.is_some() || section_scope.is_some() {
+            "... "
+        } else {
+            ">> "
+        };
+        let _ = write!(stdout, "{}", Red.paint(prompt));
         let _ = stdout.flush();
         match line_res {
             Ok(line) => {
-                #[cfg(all(windows, target_arch = "x86_64"))]
-                if line.trim() == ":exports" {
-                    m.print_exports();
+                if let Some(mut block) = pending_block.take() {
+                    match block.feed_line(&line) {
+                        BlockLineAction::Continue { .. } => {
+                            pending_block = Some(block);
+                        }
+                        BlockLineAction::Finish(block_lines) => {
+                            flush_plain_block(m, &block_lines, &mut stdout);
+                        }
+                        BlockLineAction::FinishAndReplay(block_lines) => {
+                            flush_plain_block(m, &block_lines, &mut stdout);
+                            if handle_plain_top_level_line(
+                                m,
+                                &line,
+                                &mut pending_block,
+                                &mut section_scope,
+                                &mut stdout,
+                            ) {
+                                break;
+                            }
+                        }
+                        BlockLineAction::IndentationError(msg) => {
+                            println!("IndentationError: {}", msg);
+                        }
+                    }
                     continue;
                 }
-                if matches!(line.trim(), ":q" | ":quit" | ":exit") {
-                    break;
-                }
 
-                let result = m.asm(line.to_string(), m.code_address());
-                if line.is_empty() {
-                    println!(
-                        "failed to assemble, err: {:?}",
-                        Err::<Error, MachineError>(MachineError::Unsupported)
-                    );
-                }
-                match result {
-                    Ok(r) => {
-                        println!(
-                            "{} : {} {} : {}",
-                            Red.paint("mnemonic"),
-                            line.trim(),
-                            Red.paint("hex"),
-                            r
-                        );
-                        m.write_instruction(r.bytes);
-                        let out = m.drain_child_output();
-                        if !out.is_empty() {
-                            print!("{}", String::from_utf8_lossy(&out));
-                            let _ = stdout.flush();
-                        }
-                        m.print_register();
-                        m.print_stack();
-                    }
-                    Err(e) => println!("failed to assemble, err: {:?}", e),
+                if handle_plain_top_level_line(
+                    m,
+                    &line,
+                    &mut pending_block,
+                    &mut section_scope,
+                    &mut stdout,
+                ) {
+                    break;
                 }
             }
             Err(err) => {
                 println!("Error: {:?}", err);
                 break;
             }
+        }
+    }
+    if let Some(block) = pending_block.take() {
+        match block.finish_eof() {
+            Ok(block_lines) => flush_plain_block(m, &block_lines, &mut stdout),
+            Err(msg) => println!("IndentationError: {}", msg),
         }
     }
 }
