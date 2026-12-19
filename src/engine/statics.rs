@@ -1268,6 +1268,28 @@ pub fn collect_defined_labels(source: &str) -> HashSet<String> {
     labels
 }
 
+/// Returns true if the assembly source contains any non-label instruction content.
+pub fn has_instruction_content(asm_src: &str) -> bool {
+    for part in asm_src.split(['\n', ';']) {
+        let mut s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        while let Some(colon) = s.find(':') {
+            let candidate = s[..colon].trim();
+            if is_valid_ident(candidate) {
+                s = s[colon + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+        if !s.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns true if the last statement in a `.text` block is a return instruction (`ret`/`retq`/`retn`).
 pub fn block_ends_with_ret(lines: &[String]) -> bool {
     for raw in lines.iter().rev() {
@@ -1655,5 +1677,14 @@ mod tests {
         mgr.try_apply_directive("section .bss").unwrap();
         assert!(mgr.try_apply_directive("z resq 2").is_ok());
         assert!(mgr.try_apply_directive("bad db 1").is_err());
+    }
+
+    #[test]
+    fn test_has_instruction_content() {
+        assert!(!has_instruction_content("loop:"));
+        assert!(!has_instruction_content("a: b:"));
+        assert!(!has_instruction_content("  \n ; \n"));
+        assert!(has_instruction_content("mov rax, 1"));
+        assert!(has_instruction_content("loop: add rax, 1"));
     }
 }

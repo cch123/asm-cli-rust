@@ -572,10 +572,26 @@ impl TuiApp {
             return;
         }
 
-        match machine.asm(trimmed.to_string(), machine.code_address()) {
-            Ok(encoded) => {
-                self.push_log(LogKind::Command, format!(">> {}  [{}]", trimmed, encoded));
-                match machine.start_execute_instruction(encoded.bytes) {
+        match machine.asm_verified(trimmed, machine.code_address()) {
+            Ok(verified) => {
+                if verified.disassembly.is_empty() {
+                    self.push_log(
+                        LogKind::Command,
+                        format!(">> {}  [{}]", trimmed, verified.hex),
+                    );
+                } else {
+                    self.push_log(
+                        LogKind::Command,
+                        format!(
+                            ">> {}  [{}]  (= {})",
+                            trimmed, verified.hex, verified.disassembly
+                        ),
+                    );
+                }
+                if let Some(w) = verified.warning {
+                    self.push_log(LogKind::Error, format!("decode warning: {}", w));
+                }
+                match machine.start_execute_instruction(verified.bytes) {
                     StartExecResult::Immediate(res) => {
                         if let Err(err) = res {
                             self.push_log(LogKind::Error, format!("execution error: {}", err));
@@ -593,7 +609,7 @@ impl TuiApp {
             Err(e) => {
                 self.push_log(
                     LogKind::Error,
-                    format!("assemble error ({}): {:?}", trimmed, e),
+                    format!("assemble error ({}): {}", trimmed, e),
                 );
             }
         }
@@ -712,7 +728,7 @@ impl TuiApp {
                 self.active_run = Some(handle);
             }
             Err(e) => {
-                self.push_log(LogKind::Error, format!("assemble block error: {:?}", e));
+                self.push_log(LogKind::Error, format!("assemble block error: {}", e));
             }
         }
     }
@@ -819,21 +835,52 @@ impl TuiApp {
             )));
         } else {
             for row in &self.stack.rows {
+                let (marker, marker_style) = if row.has_sp && row.has_bp {
+                    (
+                        "←sp/bp ",
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else if row.has_sp {
+                    (
+                        "←rsp   ",
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else if row.has_bp {
+                    (
+                        "←rbp   ",
+                        Style::default()
+                            .fg(Color::LightMagenta)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    ("       ", Style::default().fg(Color::DarkGray))
+                };
                 let addr_str = match self.stack.byte_size {
                     4 => format!("{:08x} : ", row.address),
                     8 => format!("{:016x} : ", row.address),
                     _ => format!("{:x} : ", row.address),
                 };
-                let mut spans = vec![Span::styled(addr_str, Style::default().fg(Color::DarkGray))];
-                for (word, is_sp) in &row.words {
-                    let style = if *is_sp {
+                let mut spans = vec![
+                    Span::styled(marker, marker_style),
+                    Span::styled(addr_str, Style::default().fg(Color::DarkGray)),
+                ];
+                for word in &row.words {
+                    let style = if word.is_sp {
                         Style::default()
                             .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else if word.is_bp {
+                        Style::default()
+                            .fg(Color::LightMagenta)
                             .add_modifier(Modifier::BOLD)
                     } else {
                         Style::default().fg(Color::White)
                     };
-                    spans.push(Span::styled(format!("{} ", word), style));
+                    spans.push(Span::styled(format!("{} ", word.hex), style));
                 }
                 stack_lines.push(Line::from(spans));
             }
@@ -844,15 +891,23 @@ impl TuiApp {
             ));
         frame.render_widget(stack_widget, middle[0]);
 
-        // 3b. Right side split vertically: Log (top) + small Stdout panel (bottom)
-        let stdout_height = if middle[1].height >= 9 {
-            (middle[1].height / 3).clamp(4, 7)
+        // 3b. Right side split vertically: Log (top) + dynamic Console panel (bottom)
+        let is_running = self.active_run.is_some();
+        let total_h = middle[1].height;
+        let console_height = if total_h < 10 {
+            (total_h / 2).max(3)
         } else {
-            (middle[1].height / 2).max(3)
+            let extra = if is_running { 3 } else { 2 };
+            let desired_console = (self.console_lines.len() as u16 + extra).max(6);
+            let min_console = (total_h * 38 / 100).max(6);
+            let max_console = (total_h * 58 / 100).max(min_console);
+            desired_console
+                .clamp(min_console, max_console)
+                .min(total_h.saturating_sub(4))
         };
         let right_panels = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Min(3), Constraint::Length(stdout_height)])
+            .constraints([Constraint::Min(3), Constraint::Length(console_height)])
             .split(middle[1]);
 
         // Log panel (commands, info, errors; auto-scrolls to bottom by exact wrapped visual lines)
@@ -883,7 +938,6 @@ impl TuiApp {
         frame.render_widget(log_widget, right_panels[0]);
 
         // Dedicated small Console panel (stdin/stdout/stderr) below Log
-        let is_running = self.active_run.is_some();
         let console_inner_width = right_panels[1].width.saturating_sub(2).max(1) as usize;
         let console_inner_height = right_panels[1].height.saturating_sub(2) as usize;
         let output_style = Style::default()

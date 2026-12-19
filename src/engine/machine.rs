@@ -1,3 +1,4 @@
+use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
 use keystone::{AsmResult, Error};
 use nu_ansi_term::Color::{Blue, Purple, Yellow};
 use std::collections::HashMap;
@@ -11,7 +12,8 @@ use super::native_unix::NativeUnix64;
 use super::native_win::{ExportedSymbol, IocpEvent, IocpNotifier, NativeWin64};
 use super::statics::{
     DirectiveOutcome, SectionKind, StaticLayout, StaticManager, StaticSymbolKind,
-    block_ends_with_ret, collect_defined_labels, join_block_lines, leading_label_name,
+    block_ends_with_ret, collect_defined_labels, has_instruction_content, join_block_lines,
+    leading_label_name,
 };
 
 const UNICORN_TEXT_SIZE: usize = 0x10000;
@@ -87,9 +89,26 @@ pub struct RegisterSnapshot {
 }
 
 #[derive(Clone, Debug)]
+pub struct VerifiedAsm {
+    pub bytes: Vec<u8>,
+    pub hex: String,
+    pub disassembly: String,
+    pub warning: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StackWord {
+    pub hex: String,
+    pub is_sp: bool,
+    pub is_bp: bool,
+}
+
+#[derive(Clone, Debug)]
 pub struct StackRow {
     pub address: u64,
-    pub words: Vec<(String, bool)>,
+    pub has_sp: bool,
+    pub has_bp: bool,
+    pub words: Vec<StackWord>,
 }
 
 #[derive(Clone, Debug)]
@@ -714,6 +733,79 @@ impl<'a> Machine<'a> {
         self.assembler.asm(input, address)
     }
 
+    /// Assemble with Keystone, reject silent 0-byte failures, and round-trip decode via `iced-x86`.
+    pub fn asm_verified(&self, src: &str, address: u64) -> Result<VerifiedAsm, String> {
+        let encoded = self
+            .asm(src.to_string(), address)
+            .map_err(|e| format!("{:?}", e))?;
+        let hex = encoded.to_string();
+
+        if encoded.bytes.is_empty() {
+            if has_instruction_content(src) {
+                return Err(
+                    "assembler produced 0 bytes for non-empty instruction (check syntax, e.g. Intel requires 'qword ptr [rsp+32]')"
+                        .to_string(),
+                );
+            }
+            return Ok(VerifiedAsm {
+                bytes: Vec::new(),
+                hex,
+                disassembly: String::new(),
+                warning: None,
+            });
+        }
+
+        let bitness = (self.byte_size * 8) as u32;
+        let mut decoder = Decoder::with_ip(bitness, &encoded.bytes, address, DecoderOptions::NONE);
+        let mut formatter = IntelFormatter::new();
+        let mut decoded_len = 0usize;
+        let mut formatted_list = Vec::new();
+        let mut decoded_mnemonics = Vec::new();
+
+        while decoder.can_decode() {
+            let instr = decoder.decode();
+            if instr.is_invalid() {
+                return Err(format!(
+                    "round-trip decode failed at +0x{:x} (bytes: {})",
+                    decoded_len, hex
+                ));
+            }
+            decoded_len += instr.len();
+            let mut text = String::new();
+            formatter.format(&instr, &mut text);
+            decoded_mnemonics.push(extract_mnemonic(&text, false));
+            formatted_list.push(text);
+        }
+
+        if decoded_len != encoded.bytes.len() {
+            return Err(format!(
+                "round-trip decode length mismatch: decoded {} of {} bytes ({})",
+                decoded_len,
+                encoded.bytes.len(),
+                hex
+            ));
+        }
+
+        let mut warning = None;
+        if !src.contains('\n') && !src.contains(';') && decoded_mnemonics.len() == 1 {
+            let raw_in = extract_mnemonic(src, true);
+            let raw_dec = &decoded_mnemonics[0];
+            if !raw_in.is_empty() && !mnemonics_match(&raw_in, raw_dec) {
+                warning = Some(format!(
+                    "mnemonic mismatch: input '{}' decoded as '{}'",
+                    raw_in, raw_dec
+                ));
+            }
+        }
+
+        Ok(VerifiedAsm {
+            bytes: encoded.bytes,
+            hex,
+            disassembly: formatted_list.join("; "),
+            warning,
+        })
+    }
+
     pub fn write_code_at(&mut self, offset: usize, byte_arr: &[u8]) -> Result<(), String> {
         match &mut self.engine {
             ExecutionEngine::Unicorn(emu) => {
@@ -832,15 +924,15 @@ impl<'a> Machine<'a> {
     }
 
     /// Non-blocking variant of `run_text_block` for the interactive TUI.
-    pub fn start_text_block(&mut self, lines: &[String]) -> Result<StartBlockResult, Error> {
+    pub fn start_text_block(&mut self, lines: &[String]) -> Result<StartBlockResult, String> {
         let source = join_block_lines(lines);
         let primary_label = leading_label_name(lines);
         let is_function = primary_label.is_some() && block_ends_with_ret(lines);
 
         let entry_offset = self.text_cursor;
         let entry_addr = self.code_address();
-        let encoded = self.asm(source, entry_addr)?;
-        let hex = encoded.to_string();
+        let encoded = self.asm_verified(&source, entry_addr)?;
+        let hex = encoded.hex;
 
         if is_function {
             let name = primary_label.unwrap();
@@ -895,15 +987,15 @@ impl<'a> Machine<'a> {
     }
 
     /// Assemble and either store (function ending in `ret`) or store + execute a multi-line `.text` block.
-    pub fn run_text_block(&mut self, lines: &[String]) -> Result<BlockResult, Error> {
+    pub fn run_text_block(&mut self, lines: &[String]) -> Result<BlockResult, String> {
         let source = join_block_lines(lines);
         let primary_label = leading_label_name(lines);
         let is_function = primary_label.is_some() && block_ends_with_ret(lines);
 
         let entry_offset = self.text_cursor;
         let entry_addr = self.code_address();
-        let encoded = self.asm(source, entry_addr)?;
-        let hex = encoded.to_string();
+        let encoded = self.asm_verified(&source, entry_addr)?;
+        let hex = encoded.hex;
 
         if is_function {
             let name = primary_label.unwrap();
@@ -980,14 +1072,17 @@ impl<'a> Machine<'a> {
         }
         self.previous_reg_value = current_reg_val_map;
 
-        let flag_bits: [(&'static str, u32); 7] = [
+        let flag_bits: [(&'static str, u32); 10] = [
             ("cf", 0),
-            ("zf", 6),
-            ("of", 11),
-            ("sf", 7),
             ("pf", 2),
             ("af", 4),
+            ("zf", 6),
+            ("sf", 7),
+            ("tf", 8),
+            ("if", 9),
             ("df", 10),
+            ("of", 11),
+            ("ac", 18),
         ];
         let flags = flag_bits
             .iter()
@@ -1016,6 +1111,7 @@ impl<'a> Machine<'a> {
             }
         };
 
+        let cur_bp_val = self.reg_read_by_name(self.fp_name).ok();
         let row_bytes = (4 * self.byte_size) as u64;
         let aligned_sp = cur_sp_val - (cur_sp_val % row_bytes);
         let rows_before = (row_count / 2) as u64;
@@ -1038,16 +1134,28 @@ impl<'a> Machine<'a> {
         for idx in (0..mem_data.len()).step_by(4 * self.byte_size) {
             let row_addr = start_address + idx as u64;
             let mut words = Vec::with_capacity(4);
+            let mut has_sp = false;
+            let mut has_bp = false;
             for offset in 0..4 {
                 let start_pos = idx + offset * self.byte_size;
                 let end_pos = start_pos + self.byte_size;
                 let mut cur = mem_data[start_pos..end_pos].to_vec();
                 cur.reverse();
-                let is_sp = (start_address + start_pos as u64) == cur_sp_val;
-                words.push((hex::encode(cur), is_sp));
+                let word_addr = start_address + start_pos as u64;
+                let is_sp = word_addr == cur_sp_val;
+                let is_bp = cur_bp_val == Some(word_addr);
+                has_sp |= is_sp;
+                has_bp |= is_bp;
+                words.push(StackWord {
+                    hex: hex::encode(cur),
+                    is_sp,
+                    is_bp,
+                });
             }
             rows.push(StackRow {
                 address: row_addr,
+                has_sp,
+                has_bp,
                 words,
             });
         }
@@ -1112,15 +1220,18 @@ impl<'a> Machine<'a> {
     }
 
     fn print_flags(&self, flag_val: u64) {
-        let flag_names = vec!["cf", "zf", "of", "sf", "pf", "af", "df"];
-        let name_to_bit = vec![
+        let flag_names = ["cf", "pf", "af", "zf", "sf", "tf", "if", "df", "of", "ac"];
+        let name_to_bit = [
             ("cf", 0),
             ("pf", 2),
             ("af", 4),
             ("zf", 6),
             ("sf", 7),
+            ("tf", 8),
+            ("if", 9),
             ("df", 10),
             ("of", 11),
+            ("ac", 18),
         ]
         .into_iter()
         .collect::<HashMap<_, _>>();
@@ -1135,6 +1246,76 @@ impl<'a> Machine<'a> {
             }
         }
     }
+}
+
+fn extract_mnemonic(text: &str, strip_labels: bool) -> String {
+    let mut s = text.trim();
+    if strip_labels {
+        while let Some(colon) = s.find(':') {
+            let candidate = s[..colon].trim();
+            if !candidate.is_empty()
+                && candidate
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+            {
+                s = s[colon + 1..].trim_start();
+            } else {
+                break;
+            }
+        }
+    }
+    for token in s.split_whitespace() {
+        let lower = token.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "lock" | "rep" | "repe" | "repz" | "repne" | "repnz"
+        ) {
+            continue;
+        }
+        return lower;
+    }
+    String::new()
+}
+
+fn normalize_mnemonic(m: &str) -> &str {
+    match m {
+        "jz" => "je",
+        "jnz" => "jne",
+        "jc" | "jnae" => "jb",
+        "jnc" | "jnb" => "jae",
+        "jna" => "jbe",
+        "jnbe" => "ja",
+        "jnge" => "jl",
+        "jnl" => "jge",
+        "jng" => "jle",
+        "jnle" => "jg",
+        "jpe" => "jp",
+        "jpo" => "jnp",
+        "sal" => "shl",
+        "retn" | "retq" => "ret",
+        "movabs" => "mov",
+        "int3" => "int",
+        "cmovz" => "cmove",
+        "cmovnz" => "cmovne",
+        "setz" => "sete",
+        "setnz" => "setne",
+        "loopz" => "loope",
+        "loopnz" => "loopne",
+        other => other,
+    }
+}
+
+fn mnemonics_match(input: &str, decoded: &str) -> bool {
+    let norm_in = normalize_mnemonic(input);
+    let norm_dec = normalize_mnemonic(decoded);
+    if norm_in == norm_dec {
+        return true;
+    }
+    // Allow AT&T size suffixes (b/w/l/q) when stripping matches the decoded mnemonic.
+    if let Some(stripped) = input.strip_suffix(['b', 'w', 'l', 'q']) {
+        return normalize_mnemonic(stripped) == norm_dec;
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1582,5 +1763,39 @@ mod tests {
         m.execute_instruction(recover.bytes)
             .expect("execute after interrupt");
         assert_eq!(m.reg_read_by_name("rax").unwrap(), 42);
+    }
+
+    #[test]
+    fn test_asm_verified_rejects_zero_byte_and_decodes_roundtrip() {
+        let m = Machine::new_from_arch("x64").expect("init x64");
+        let addr = 0x1000;
+
+        let err1 = m.asm_verified("mov qword 32[rsp], 0", addr).unwrap_err();
+        assert!(err1.contains("0 bytes"), "unexpected error: {}", err1);
+
+        let err2 = m.asm_verified("mov qword [rsp+32], 0", addr).unwrap_err();
+        assert!(err2.contains("0 bytes"), "unexpected error: {}", err2);
+
+        let ok1 = m
+            .asm_verified("mov qword ptr [rsp+32], 0", addr)
+            .expect("valid qword ptr mov");
+        assert!(!ok1.bytes.is_empty());
+        assert!(ok1.disassembly.to_ascii_lowercase().contains("mov"));
+        assert!(ok1.warning.is_none());
+
+        let ok2 = m.asm_verified("mov ecx, -10", addr).expect("mov ecx, -10");
+        assert_eq!(ok2.hex, "b9f6ffffff");
+        assert!(ok2.disassembly.to_ascii_lowercase().contains("mov ecx"));
+        assert!(ok2.warning.is_none());
+    }
+
+    #[test]
+    fn test_flags_include_if_tf_ac() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        let snap = m.capture_registers();
+        let names: Vec<&str> = snap.flags.iter().map(|f| f.name).collect();
+        assert!(names.contains(&"if"));
+        assert!(names.contains(&"tf"));
+        assert!(names.contains(&"ac"));
     }
 }

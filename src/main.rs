@@ -6,7 +6,7 @@ use crate::engine::statics::{
     parse_stdin_command, starts_multiline_block,
 };
 use clap::Parser;
-use keystone::{Error, OptionType, OptionValue};
+use keystone::{OptionType, OptionValue};
 use nu_ansi_term::Color::Red;
 use unicorn_engine::unicorn_const::Prot;
 
@@ -129,7 +129,7 @@ fn flush_plain_block(m: &mut Machine<'_>, lines: &[String], stdout: &mut io::Std
             m.print_register();
             m.print_stack();
         }
-        Err(e) => println!("failed to assemble block, err: {:?}", e),
+        Err(e) => println!("failed to assemble block, err: {}", e),
     }
 }
 
@@ -251,22 +251,29 @@ fn handle_plain_top_level_line(
         return false;
     }
 
-    let result = m.asm(trimmed.to_string(), m.code_address());
-    if trimmed.is_empty() {
-        println!(
-            "failed to assemble, err: {:?}",
-            Err::<Error, MachineError>(MachineError::Unsupported)
-        );
-    }
-    match result {
+    match m.asm_verified(trimmed, m.code_address()) {
         Ok(r) => {
-            println!(
-                "{} : {} {} : {}",
-                Red.paint("mnemonic"),
-                trimmed,
-                Red.paint("hex"),
-                r
-            );
+            if r.disassembly.is_empty() {
+                println!(
+                    "{} : {} {} : {}",
+                    Red.paint("mnemonic"),
+                    trimmed,
+                    Red.paint("hex"),
+                    r.hex
+                );
+            } else {
+                println!(
+                    "{} : {} {} : {} (= {})",
+                    Red.paint("mnemonic"),
+                    trimmed,
+                    Red.paint("hex"),
+                    r.hex,
+                    r.disassembly
+                );
+            }
+            if let Some(w) = r.warning {
+                println!("decode warning: {}", w);
+            }
             m.write_instruction(r.bytes);
             let out = m.drain_child_output();
             if !out.is_empty() {
@@ -276,7 +283,7 @@ fn handle_plain_top_level_line(
             m.print_register();
             m.print_stack();
         }
-        Err(e) => println!("failed to assemble, err: {:?}", e),
+        Err(e) => println!("failed to assemble, err: {}", e),
     }
     false
 }

@@ -8,6 +8,7 @@ edition = "2024"
 keystone = { package = "hexpatch-keystone", version = "0.9.4" }
 unicorn-engine = { version = "2.1.5", default-features = false, features = ["arch_x86"] }
 hex = "0.4.3"
+iced-x86 = "1.22.0"
 ratatui = { version = "0.30.2", features = ["crossterm_0_29"] }
 crossterm = "0.29.0"
 nu-ansi-term = "0.50.3"
