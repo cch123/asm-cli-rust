@@ -19,9 +19,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64, CONTEXT_SEGMENTS_AMD64,
-    CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT, DebugBreakProcess,
-    DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT,
+    CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_FLOATING_POINT_AMD64, CONTEXT_INTEGER_AMD64,
+    CONTEXT_SEGMENTS_AMD64, CREATE_PROCESS_DEBUG_EVENT, ContinueDebugEvent, DEBUG_EVENT,
+    DebugBreakProcess, DebugSetProcessKillOnExit, EXCEPTION_DEBUG_EVENT, EXIT_PROCESS_DEBUG_EVENT,
     FlushInstructionCache, GetThreadContext, LOAD_DLL_DEBUG_EVENT, ReadProcessMemory,
     SetThreadContext, WaitForDebugEvent, WriteProcessMemory,
 };
@@ -59,7 +59,10 @@ const ARENA_SIZE: usize = BSS_OFFSET + STATIC_SECTION_SIZE; // 320 KiB total are
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 const TRAMPOLINE_STRIDE: usize = 8; // 6-byte `jmp [rip+disp32]` + 2-byte nop padding
 
-const CONTEXT_MASK: u32 = CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64 | CONTEXT_SEGMENTS_AMD64;
+const CONTEXT_MASK: u32 = CONTEXT_CONTROL_AMD64
+    | CONTEXT_INTEGER_AMD64
+    | CONTEXT_SEGMENTS_AMD64
+    | CONTEXT_FLOATING_POINT_AMD64;
 const IOCP_KEY_STDOUT: usize = 1;
 const IOCP_KEY_EXEC_DONE: usize = 2;
 const IOCP_KEY_USER: usize = 3;
@@ -984,8 +987,45 @@ impl NativeWin64 {
             "rbp" => c.Rbp = value,
             "rsp" => c.Rsp = value,
             "flags" => c.EFlags = value as u32,
+            "mxcsr" => {
+                c.MxCsr = value as u32;
+                c.Anonymous.FltSave.MxCsr = value as u32;
+            }
             _ => return Err(format!("cannot write register: {}", reg_name)),
         }
+        self.apply_context()
+    }
+
+    pub fn read_xmm(&self) -> ([u128; 16], u32) {
+        let mut regs = [0u128; 16];
+        let flt = unsafe { &self.last_ctx.0.Anonymous.FltSave };
+        for (i, slot) in regs.iter_mut().enumerate() {
+            let m = flt.XmmRegisters[i];
+            *slot = u128::from(m.Low) | (u128::from(m.High as u64) << 64);
+        }
+        let mxcsr = if self.last_ctx.0.MxCsr != 0 {
+            self.last_ctx.0.MxCsr
+        } else {
+            flt.MxCsr
+        };
+        (regs, mxcsr)
+    }
+
+    pub fn write_xmm(&mut self, idx: usize, val: u128) -> Result<(), String> {
+        if idx >= 16 {
+            return Err(format!("invalid xmm index: {}", idx));
+        }
+        unsafe {
+            let m = &mut self.last_ctx.0.Anonymous.FltSave.XmmRegisters[idx];
+            m.Low = val as u64;
+            m.High = (val >> 64) as u64 as i64;
+        }
+        self.apply_context()
+    }
+
+    pub fn write_mxcsr(&mut self, val: u32) -> Result<(), String> {
+        self.last_ctx.0.MxCsr = val;
+        self.last_ctx.0.Anonymous.FltSave.MxCsr = val;
         self.apply_context()
     }
 

@@ -17,7 +17,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::engine::machine::{
     ExecPoll, Machine, RegisterSnapshot, RunningExecution, StackSnapshot, StartBlockResult,
-    StartExecResult,
+    StartExecResult, XmmSnapshot,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
 use crate::engine::native_win::{IocpEvent, IocpNotifier};
@@ -54,6 +54,8 @@ struct ConsoleLine {
 struct TuiApp {
     syntax_label: String,
     regs: RegisterSnapshot,
+    xmm: XmmSnapshot,
+    show_xmm: bool,
     stack: StackSnapshot,
     logs: Vec<LogLine>,
     log_scroll_from_bottom: usize,
@@ -76,6 +78,7 @@ struct TuiApp {
 impl TuiApp {
     fn new(machine: &mut Machine<'_>, syntax_label: String) -> Self {
         let regs = machine.capture_registers();
+        let xmm = machine.capture_xmm();
         let stack = machine.capture_stack(8);
         let mut logs = vec![LogLine {
             kind: LogKind::Info,
@@ -99,6 +102,8 @@ impl TuiApp {
         Self {
             syntax_label,
             regs,
+            xmm,
+            show_xmm: false,
             stack,
             logs,
             log_scroll_from_bottom: 0,
@@ -155,6 +160,7 @@ impl TuiApp {
                     self.drain_and_log_stdout(machine);
                     self.push_log(LogKind::Error, "[execution interrupted (Ctrl-C)]");
                     self.regs = machine.capture_registers();
+                    self.xmm = machine.capture_xmm();
                     self.stack = machine.capture_stack(8);
                     self.queued_replay = None;
                     self.input.clear();
@@ -174,6 +180,7 @@ impl TuiApp {
                     self.drain_and_log_stdout(machine);
                     self.push_log(LogKind::Error, "[execution interrupted (Esc)]");
                     self.regs = machine.capture_registers();
+                    self.xmm = machine.capture_xmm();
                     self.stack = machine.capture_stack(8);
                     self.queued_replay = None;
                     self.input.clear();
@@ -346,6 +353,7 @@ impl TuiApp {
             ":mem",
             ":dis",
             ":reg",
+            ":xmm",
             ":undo",
             ":reset",
             ":save",
@@ -516,6 +524,7 @@ impl TuiApp {
                 match machine.undo() {
                     Ok(left) => {
                         self.regs = machine.capture_registers();
+                        self.xmm = machine.capture_xmm();
                         self.stack = machine.capture_stack(8);
                         self.push_log(
                             LogKind::Info,
@@ -524,6 +533,23 @@ impl TuiApp {
                     }
                     Err(err) => self.push_log(LogKind::Error, format!("undo error: {}", err)),
                 }
+                if let Some(indent) = section_next_indent {
+                    self.input = " ".repeat(indent);
+                    self.cursor = self.input.len();
+                }
+                return;
+            }
+            ":xmm" => {
+                self.show_xmm = !self.show_xmm;
+                self.xmm = machine.capture_xmm();
+                self.push_log(
+                    LogKind::Info,
+                    if self.show_xmm {
+                        "[xmm] SSE/XMM panel shown"
+                    } else {
+                        "[xmm] SSE/XMM panel hidden"
+                    },
+                );
                 if let Some(indent) = section_next_indent {
                     self.input = " ".repeat(indent);
                     self.cursor = self.input.len();
@@ -547,6 +573,7 @@ impl TuiApp {
                         self.session_lines.clear();
                         self.console_lines.clear();
                         self.regs = machine.capture_registers();
+                        self.xmm = machine.capture_xmm();
                         self.stack = machine.capture_stack(8);
                         self.push_log(LogKind::Info, "[reset] session restarted");
                     }
@@ -674,25 +701,21 @@ impl TuiApp {
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
             match parse_reg_assignment(rest) {
-                Ok((name, val_str)) => match machine.resolve_expr_u64(&val_str) {
-                    Ok(val) => {
-                        machine.push_undo_snapshot();
-                        match machine.reg_write_by_name(&name, val) {
-                            Ok(()) => {
-                                self.regs = machine.capture_registers();
-                                self.stack = machine.capture_stack(8);
-                                self.push_log(
-                                    LogKind::Info,
-                                    format!("[reg] {} = 0x{:x} ({})", name, val, val),
-                                );
-                            }
-                            Err(e) => {
-                                self.push_log(LogKind::Error, format!("reg error: {:?}", e));
-                            }
+                Ok((name, val_str)) => {
+                    machine.push_undo_snapshot();
+                    match machine.write_reg_from_str(&name, &val_str) {
+                        Ok(summary) => {
+                            self.regs = machine.capture_registers();
+                            self.xmm = machine.capture_xmm();
+                            self.stack = machine.capture_stack(8);
+                            self.push_log(LogKind::Info, format!("[reg] {}", summary));
+                        }
+                        Err(err) => {
+                            let _ = machine.undo();
+                            self.push_log(LogKind::Error, format!("reg error: {}", err));
                         }
                     }
-                    Err(err) => self.push_log(LogKind::Error, err),
-                },
+                }
                 Err(err) => self.push_log(LogKind::Error, err),
             }
             if let Some(indent) = section_next_indent {
@@ -899,6 +922,7 @@ impl TuiApp {
                         }
                         self.drain_and_log_stdout(machine);
                         self.regs = machine.capture_registers();
+                        self.xmm = machine.capture_xmm();
                         self.stack = machine.capture_stack(8);
                     }
                     StartExecResult::Running(handle) => {
@@ -939,6 +963,7 @@ impl TuiApp {
         }
         self.drain_and_log_stdout(machine);
         self.regs = machine.capture_registers();
+        self.xmm = machine.capture_xmm();
         self.stack = machine.capture_stack(8);
         if let Some(replay) = self.queued_replay.take() {
             self.submit_line(replay, machine);
@@ -1014,6 +1039,7 @@ impl TuiApp {
                 }
                 self.drain_and_log_stdout(machine);
                 self.regs = machine.capture_registers();
+                self.xmm = machine.capture_xmm();
                 self.stack = machine.capture_stack(8);
             }
             Ok(StartBlockResult::Running {
@@ -1042,16 +1068,38 @@ impl TuiApp {
     fn draw(&self, frame: &mut Frame<'_>, machine: &Machine<'_>) {
         let area = frame.area();
         let reg_height = (self.regs.rows.len() as u16 + 3).clamp(6, 12);
+        let xmm_cols = if area.width >= 170 { 4 } else { 2 };
+        let xmm_rows = self.xmm.regs.len().div_ceil(xmm_cols) as u16;
+        let xmm_height = if self.show_xmm {
+            (xmm_rows + 3).min(area.height.saturating_sub(reg_height + 12))
+        } else {
+            0
+        };
 
-        let outer = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(3),          // Header
-                Constraint::Length(reg_height), // CPU Registers (in-place)
-                Constraint::Min(7),             // Stack + Log/Output
-                Constraint::Length(3),          // Input box
-            ])
-            .split(area);
+        let (header_area, reg_area, xmm_area, middle_area, input_area) = if xmm_height > 0 {
+            let outer = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),          // Header
+                    Constraint::Length(reg_height), // CPU Registers (in-place)
+                    Constraint::Length(xmm_height), // SSE / XMM Context
+                    Constraint::Min(7),             // Stack + Log/Output
+                    Constraint::Length(3),          // Input box
+                ])
+                .split(area);
+            (outer[0], outer[1], Some(outer[2]), outer[3], outer[4])
+        } else {
+            let outer = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(3),          // Header
+                    Constraint::Length(reg_height), // CPU Registers (in-place)
+                    Constraint::Min(7),             // Stack + Log/Output
+                    Constraint::Length(3),          // Input box
+                ])
+                .split(area);
+            (outer[0], outer[1], None, outer[2], outer[3])
+        };
 
         // 1. Header
         let header_text = format!(
@@ -1070,7 +1118,7 @@ impl TuiApp {
                 .borders(Borders::ALL)
                 .title(" asm-cli-rust "),
         );
-        frame.render_widget(header, outer[0]);
+        frame.render_widget(header, header_area);
 
         // 2. CPU Registers + Flags (updated in-place)
         let mut reg_lines: Vec<Line<'_>> = Vec::with_capacity(self.regs.rows.len() + 1);
@@ -1117,19 +1165,84 @@ impl TuiApp {
             Paragraph::new(reg_lines).block(Block::default().borders(Borders::ALL).title(
                 Span::styled(" CPU Context ", Style::default().fg(Color::Yellow)),
             ));
-        frame.render_widget(regs_widget, outer[1]);
+        frame.render_widget(regs_widget, reg_area);
+
+        // 2b. Optional SSE / XMM Context panel (:xmm toggle)
+        if let Some(x_area) = xmm_area {
+            let mut xmm_lines: Vec<Line<'_>> = Vec::with_capacity(xmm_rows as usize + 1);
+            for chunk in self.xmm.regs.chunks(xmm_cols) {
+                let mut spans: Vec<Span<'_>> = Vec::new();
+                for entry in chunk {
+                    spans.push(Span::styled(
+                        format!("{:<5}", entry.name),
+                        Style::default().fg(Color::DarkGray),
+                    ));
+                    spans.push(Span::raw(": "));
+                    let val_style = if entry.changed {
+                        Style::default()
+                            .fg(Color::LightCyan)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(Color::White)
+                    };
+                    spans.push(Span::styled(format!("0x{:032x}", entry.value), val_style));
+                    spans.push(Span::raw("  "));
+                }
+                xmm_lines.push(Line::from(spans));
+            }
+            let mxcsr_style = if self.xmm.mxcsr_changed {
+                Style::default()
+                    .fg(Color::LightCyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(Color::White)
+            };
+            let mut mx_spans = vec![
+                Span::styled("mxcsr: ", Style::default().fg(Color::Yellow)),
+                Span::styled(format!("0x{:08x}  ", self.xmm.mxcsr), mxcsr_style),
+            ];
+            for (name, bit) in [
+                ("ie", 0),
+                ("de", 1),
+                ("ze", 2),
+                ("oe", 3),
+                ("ue", 4),
+                ("pe", 5),
+            ] {
+                let set = ((self.xmm.mxcsr >> bit) & 1) == 1;
+                let style = if set {
+                    Style::default()
+                        .fg(Color::LightCyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                mx_spans.push(Span::styled(
+                    format!("{}({}) ", name, usize::from(set)),
+                    style,
+                ));
+            }
+            xmm_lines.push(Line::from(mx_spans));
+            let xmm_widget = Paragraph::new(xmm_lines).block(
+                Block::default().borders(Borders::ALL).title(Span::styled(
+                    " SSE / XMM Context (:xmm) ",
+                    Style::default().fg(Color::Yellow),
+                )),
+            );
+            frame.render_widget(xmm_widget, x_area);
+        }
 
         // 3. Middle split: Stack | Log/Output
         let middle = if area.width >= 108 {
             Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
-                .split(outer[2])
+                .split(middle_area)
         } else {
             Layout::default()
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(outer[2])
+                .split(middle_area)
         };
 
         // 3a. Stack panel
@@ -1301,9 +1414,9 @@ impl TuiApp {
         } else if self.section_scope.is_some() {
             " Tab/Shift-Tab: indent | Empty Enter, dedent, or Esc: return to .text "
         } else if cfg!(all(windows, target_arch = "x86_64")) {
-            " Enter: run | Tab: complete | :mem :dis :reg :undo :reset :save :load :exports | :q "
+            " Enter: run | Tab: complete | :xmm :mem :dis :reg :undo :reset :save :load :exports | :q "
         } else {
-            " Enter: run | Tab: complete | :mem :dis :reg :undo :reset :save :load :statics | :q "
+            " Enter: run | Tab: complete | :xmm :mem :dis :reg :undo :reset :save :load :statics | :q "
         };
         let active_sec = machine.statics.active_section();
         let prompt_prefix = if is_running {
@@ -1350,13 +1463,13 @@ impl TuiApp {
                     Style::default().fg(Color::DarkGray),
                 ))),
         );
-        frame.render_widget(input_widget, outer[3]);
+        frame.render_widget(input_widget, input_area);
 
         // Position blinking cursor inside the input box
         let cursor_cols = self.input[..self.cursor].chars().count() as u16;
-        let max_x = outer[3].x + outer[3].width.saturating_sub(2);
-        let cursor_x = (outer[3].x + 1 + prompt_prefix.len() as u16 + cursor_cols).min(max_x);
-        let cursor_y = outer[3].y + 1;
+        let max_x = input_area.x + input_area.width.saturating_sub(2);
+        let cursor_x = (input_area.x + 1 + prompt_prefix.len() as u16 + cursor_cols).min(max_x);
+        let cursor_y = input_area.y + 1;
         frame.set_cursor_position(Position::new(cursor_x, cursor_y));
     }
 }

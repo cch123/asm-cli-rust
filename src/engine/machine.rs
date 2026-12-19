@@ -2,8 +2,8 @@ use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
 use keystone::{AsmResult, Error};
 use nu_ansi_term::Color::{Blue, Purple, Yellow};
 use std::collections::HashMap;
-use unicorn_engine::Unicorn;
 use unicorn_engine::unicorn_const::{Prot, SECOND_SCALE, uc_error};
+use unicorn_engine::{RegisterX86, Unicorn};
 
 use super::cpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -89,6 +89,44 @@ pub struct RegisterSnapshot {
 }
 
 #[derive(Clone, Debug)]
+pub struct XmmEntry {
+    pub name: &'static str,
+    pub value: u128,
+    pub changed: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct XmmSnapshot {
+    pub regs: Vec<XmmEntry>,
+    pub mxcsr: u32,
+    pub mxcsr_changed: bool,
+}
+
+const XMM_NAMES: [&str; 16] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+    "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+];
+
+const UNICORN_XMM_REGS: [RegisterX86; 16] = [
+    RegisterX86::XMM0,
+    RegisterX86::XMM1,
+    RegisterX86::XMM2,
+    RegisterX86::XMM3,
+    RegisterX86::XMM4,
+    RegisterX86::XMM5,
+    RegisterX86::XMM6,
+    RegisterX86::XMM7,
+    RegisterX86::XMM8,
+    RegisterX86::XMM9,
+    RegisterX86::XMM10,
+    RegisterX86::XMM11,
+    RegisterX86::XMM12,
+    RegisterX86::XMM13,
+    RegisterX86::XMM14,
+    RegisterX86::XMM15,
+];
+
+#[derive(Clone, Debug)]
 pub struct VerifiedAsm {
     pub bytes: Vec<u8>,
     pub hex: String,
@@ -163,6 +201,8 @@ pub enum StartBlockResult {
 #[derive(Clone, Debug)]
 pub struct MachineSnapshot {
     regs: Vec<(String, u64)>,
+    xmm: Vec<u128>,
+    mxcsr: u32,
     stack_addr: u64,
     stack_bytes: Vec<u8>,
     data_bytes: Vec<u8>,
@@ -182,6 +222,8 @@ pub struct Machine<'a> {
     pub sorted_reg_names: Vec<&'a str>,
     pub byte_size: usize,
     pub previous_reg_value: HashMap<&'a str, u64>,
+    previous_xmm: [u128; 16],
+    previous_mxcsr: u32,
     pub cpu: (cpu::Arch, cpu::Mode),
     pub sp: i32, // stack pointer
     pub fp: i32, // stack frame
@@ -279,7 +321,7 @@ impl<'a> Machine<'a> {
         };
 
         let arch_name = Self::get_arch_name(arch, mode)?.to_string();
-        Ok(Self {
+        let mut machine = Self {
             engine,
             assembler,
             statics: StaticManager::new(static_layout),
@@ -289,6 +331,8 @@ impl<'a> Machine<'a> {
             sorted_reg_names,
             byte_size: arch_meta.int_size(),
             previous_reg_value: prev_reg_value,
+            previous_xmm: [0; 16],
+            previous_mxcsr: 0x1f80,
             cpu: arch_meta.cpu(),
 
             sp: arch_meta.sp_reg(),
@@ -299,7 +343,12 @@ impl<'a> Machine<'a> {
             undo_stack: Vec::new(),
             unicorn_init: None,
             keystone_syntax: None,
-        })
+        };
+        if let Ok((xmm, mxcsr)) = machine.read_xmm_state() {
+            machine.previous_xmm = xmm;
+            machine.previous_mxcsr = mxcsr;
+        }
+        Ok(machine)
     }
 
     pub fn new_from_arch(arch_name: &str) -> Result<Self, MachineError> {
@@ -494,11 +543,16 @@ impl<'a> Machine<'a> {
             Vec::new()
         };
 
+        let (xmm_all, mxcsr) = self.read_xmm_state().unwrap_or(([0; 16], 0x1f80));
+        let xmm = xmm_all[..self.xmm_count()].to_vec();
+
         if self.undo_stack.len() >= MAX_UNDO_SNAPSHOTS {
             self.undo_stack.remove(0);
         }
         self.undo_stack.push(MachineSnapshot {
             regs,
+            xmm,
+            mxcsr,
             stack_addr,
             stack_bytes,
             data_bytes,
@@ -516,6 +570,12 @@ impl<'a> Machine<'a> {
             self.reg_write_by_name(&name, val)
                 .map_err(|e| format!("failed to restore {}: {:?}", name, e))?;
         }
+        for (idx, val) in snap.xmm.iter().enumerate() {
+            self.write_xmm(idx, *val)
+                .map_err(|e| format!("failed to restore xmm{}: {:?}", idx, e))?;
+        }
+        self.write_mxcsr(snap.mxcsr)
+            .map_err(|e| format!("failed to restore mxcsr: {:?}", e))?;
         if !snap.stack_bytes.is_empty() {
             let _ = self.write_mem(snap.stack_addr, &snap.stack_bytes);
         }
@@ -729,8 +789,169 @@ impl<'a> Machine<'a> {
         Ok(lines)
     }
 
+    pub fn xmm_count(&self) -> usize {
+        if self.byte_size == 8 { 16 } else { 8 }
+    }
+
+    pub fn read_xmm_state(&self) -> Result<([u128; 16], u32), MachineError> {
+        match &self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let mut regs = [0u128; 16];
+                let count = self.xmm_count();
+                for (i, reg) in UNICORN_XMM_REGS.iter().take(count).enumerate() {
+                    let raw = emu.reg_read_long(*reg).map_err(MachineError::Unicorn)?;
+                    let mut buf = [0u8; 16];
+                    let n = raw.len().min(16);
+                    buf[..n].copy_from_slice(&raw[..n]);
+                    regs[i] = u128::from_le_bytes(buf);
+                }
+                let mxcsr = emu
+                    .reg_read(RegisterX86::MXCSR)
+                    .map_err(MachineError::Unicorn)? as u32;
+                Ok((regs, mxcsr))
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => Ok(native.read_xmm()),
+        }
+    }
+
+    pub fn write_xmm(&mut self, idx: usize, val: u128) -> Result<(), MachineError> {
+        if idx >= self.xmm_count() {
+            return Err(MachineError::Unsupported);
+        }
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => {
+                let buf = val.to_le_bytes();
+                emu.reg_write_long(UNICORN_XMM_REGS[idx], &buf)
+                    .map_err(MachineError::Unicorn)
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => {
+                native.write_xmm(idx, val).map_err(MachineError::Native)
+            }
+        }
+    }
+
+    pub fn write_mxcsr(&mut self, val: u32) -> Result<(), MachineError> {
+        match &mut self.engine {
+            ExecutionEngine::Unicorn(emu) => emu
+                .reg_write(RegisterX86::MXCSR, val as u64)
+                .map_err(MachineError::Unicorn),
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            ExecutionEngine::Native(native) => {
+                native.write_mxcsr(val).map_err(MachineError::Native)
+            }
+        }
+    }
+
+    pub fn capture_xmm(&mut self) -> XmmSnapshot {
+        let count = self.xmm_count();
+        let (vals, mxcsr) = self.read_xmm_state().unwrap_or(([0; 16], 0));
+        let mut regs = Vec::with_capacity(count);
+        for i in 0..count {
+            let value = vals[i];
+            let changed = self.previous_xmm[i] != value;
+            regs.push(XmmEntry {
+                name: XMM_NAMES[i],
+                value,
+                changed,
+            });
+        }
+        let mxcsr_changed = self.previous_mxcsr != mxcsr;
+        self.previous_xmm = vals;
+        self.previous_mxcsr = mxcsr;
+        XmmSnapshot {
+            regs,
+            mxcsr,
+            mxcsr_changed,
+        }
+    }
+
+    pub fn print_xmm(&mut self) {
+        let snap = self.capture_xmm();
+        println!(
+            "{}",
+            Yellow.paint("----------------- sse / xmm context -----------------")
+        );
+        for pair in snap.regs.chunks(2) {
+            for entry in pair {
+                let val_str = format!("0x{:032x}", entry.value);
+                if entry.changed {
+                    print!("{:<5} : {}  ", entry.name, Blue.paint(val_str));
+                } else {
+                    print!("{:<5} : {}  ", entry.name, val_str);
+                }
+            }
+            println!();
+        }
+        let mxcsr_str = format!("0x{:08x}", snap.mxcsr);
+        if snap.mxcsr_changed {
+            print!("mxcsr : {}  ", Blue.paint(mxcsr_str));
+        } else {
+            print!("mxcsr : {}  ", mxcsr_str);
+        }
+        for (name, bit) in [
+            ("ie", 0),
+            ("de", 1),
+            ("ze", 2),
+            ("oe", 3),
+            ("ue", 4),
+            ("pe", 5),
+        ] {
+            let set = (snap.mxcsr >> bit) & 1;
+            if set == 1 {
+                print!("{} ", Blue.paint(format!("{}(1)", name)));
+            } else {
+                print!("{}(0) ", name);
+            }
+        }
+        println!("\n");
+    }
+
+    pub fn write_reg_from_str(&mut self, name: &str, value_str: &str) -> Result<String, String> {
+        let lower = name.trim().to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("xmm") {
+            let idx: usize = rest
+                .parse()
+                .map_err(|_| format!("unknown xmm register '{}'", name))?;
+            if idx >= self.xmm_count() {
+                return Err(format!(
+                    "register '{}' not available in current architecture",
+                    lower
+                ));
+            }
+            let val = parse_u128_literal(value_str)?;
+            self.write_xmm(idx, val)
+                .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
+            return Ok(format!("{} = 0x{:032x}", lower, val));
+        }
+        if lower == "mxcsr" {
+            let val = self.resolve_expr_u64(value_str)? as u32;
+            self.write_mxcsr(val)
+                .map_err(|e| format!("failed to write mxcsr: {:?}", e))?;
+            return Ok(format!("mxcsr = 0x{:08x}", val));
+        }
+        let val = self.resolve_expr_u64(value_str)?;
+        self.reg_write_by_name(&lower, val)
+            .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
+        Ok(format!("{} = 0x{:016x}", lower, val))
+    }
+
     pub fn completion_candidates(&self) -> Vec<String> {
         let mut out: Vec<String> = self.register_map.keys().map(|s| (*s).to_string()).collect();
+        for name in XMM_NAMES.iter().take(self.xmm_count()) {
+            out.push((*name).to_string());
+        }
+        out.push("mxcsr".to_string());
         for sym in self.statics.symbols() {
             out.push(sym.name.clone());
         }
@@ -1643,6 +1864,22 @@ impl<'a> Machine<'a> {
     }
 }
 
+fn parse_u128_literal(token: &str) -> Result<u128, String> {
+    let t = token.trim();
+    if t.is_empty() {
+        return Err("empty 128-bit literal".to_string());
+    }
+    let clean = t.replace('_', "");
+    let lower = clean.to_ascii_lowercase();
+    if let Some(hex) = lower.strip_prefix("0x") {
+        return u128::from_str_radix(hex, 16)
+            .map_err(|_| format!("invalid 128-bit hex value '{}'", token));
+    }
+    clean
+        .parse::<u128>()
+        .map_err(|_| format!("invalid 128-bit value '{}'", token))
+}
+
 fn extract_mnemonic(text: &str, strip_labels: bool) -> String {
     let mut s = text.trim();
     if strip_labels {
@@ -2295,5 +2532,84 @@ mod tests {
         let enc = m.asm_verified("mov rax, 77", m.code_address()).unwrap();
         m.execute_instruction(enc.bytes).unwrap();
         assert_eq!(m.reg_read_by_name("rax").unwrap(), 77);
+    }
+
+    #[test]
+    fn test_unicorn_xmm_sse_and_undo() {
+        let mut m = Machine::new_from_arch("x64").expect("init x64");
+        m.configure_unicorn(0x01300000, 0x10000000, 0, 0x20000000, Prot::ALL)
+            .expect("configure unicorn");
+
+        let init_snap = m.capture_xmm();
+        assert_eq!(init_snap.regs.len(), 16);
+        assert_eq!(init_snap.regs[0].value, 0);
+
+        m.push_undo_snapshot();
+        for insn in [
+            "mov rax, 0x1122334455667788",
+            "movq xmm0, rax",
+            "punpcklqdq xmm0, xmm0",
+            "paddq xmm0, xmm0",
+        ] {
+            let enc = m.asm_verified(insn, m.code_address()).unwrap();
+            m.execute_instruction(enc.bytes).unwrap();
+        }
+
+        let after = m.capture_xmm();
+        let expected = 0x2244_6688_aacc_ef10_2244_6688_aacc_ef10_u128;
+        assert_eq!(after.regs[0].value, expected);
+        assert!(after.regs[0].changed);
+
+        m.write_reg_from_str("xmm1", "0x0123456789abcdef_fedcba9876543210")
+            .unwrap();
+        let after_write = m.capture_xmm();
+        assert_eq!(
+            after_write.regs[1].value,
+            0x0123456789abcdef_fedcba9876543210u128
+        );
+
+        m.undo().unwrap();
+        let undone = m.capture_xmm();
+        assert_eq!(undone.regs[0].value, 0);
+        assert_eq!(undone.regs[1].value, 0);
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn test_native_win_xmm_sse_and_undo() {
+        let mut m = Machine::new_from_arch_with_backend("x64", Backend::Native)
+            .expect("spawn native win64 child");
+
+        let _ = m.capture_xmm();
+        m.push_undo_snapshot();
+        for insn in [
+            "mov rax, 0x1122334455667788",
+            "movq xmm0, rax",
+            "punpcklqdq xmm0, xmm0",
+            "paddq xmm0, xmm0",
+        ] {
+            let enc = m.asm_verified(insn, m.code_address()).unwrap();
+            m.execute_instruction(enc.bytes).unwrap();
+        }
+
+        let after = m.capture_xmm();
+        assert_eq!(
+            after.regs[0].value,
+            0x2244_6688_aacc_ef10_2244_6688_aacc_ef10_u128
+        );
+        assert!(after.regs[0].changed);
+
+        m.write_reg_from_str("xmm2", "0xdeadbeefcafebabe_0102030405060708")
+            .unwrap();
+        let after_write = m.capture_xmm();
+        assert_eq!(
+            after_write.regs[2].value,
+            0xdeadbeefcafebabe_0102030405060708u128
+        );
+
+        m.undo().unwrap();
+        let undone = m.capture_xmm();
+        assert_eq!(undone.regs[0].value, 0);
+        assert_eq!(undone.regs[2].value, 0);
     }
 }

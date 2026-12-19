@@ -14,6 +14,7 @@ const BSS_OFFSET: usize = 0x40000;
 const ARENA_SIZE: usize = BSS_OFFSET + STATIC_SECTION_SIZE; // 320 KiB total arena
 const EXEC_TIMEOUT: Duration = Duration::from_secs(10);
 const NT_PRSTATUS: usize = 1;
+const NT_PRFPREG: usize = 2;
 
 unsafe extern "C" {
     static environ: *const *mut c_char;
@@ -97,6 +98,7 @@ pub struct NativeUnix64 {
     stdout_read_fd: c_int,
     code_base: u64,
     last_regs: libc::user_regs_struct,
+    last_fpregs: libc::user_fpregs_struct,
     exited: Option<i32>,
 }
 
@@ -258,6 +260,7 @@ impl NativeUnix64 {
             stdout_read_fd: out_read_fd,
             code_base,
             last_regs: unsafe { zeroed() },
+            last_fpregs: unsafe { zeroed() },
             exited: None,
         };
 
@@ -650,6 +653,39 @@ impl NativeUnix64 {
         self.write_static_mem(super::statics::SectionKind::Data, address, data)
     }
 
+    pub fn read_xmm(&self) -> ([u128; 16], u32) {
+        let mut regs = [0u128; 16];
+        for (i, slot) in regs.iter_mut().enumerate() {
+            let base = i * 4;
+            let mut bytes = [0u8; 16];
+            bytes[0..4].copy_from_slice(&self.last_fpregs.xmm_space[base].to_le_bytes());
+            bytes[4..8].copy_from_slice(&self.last_fpregs.xmm_space[base + 1].to_le_bytes());
+            bytes[8..12].copy_from_slice(&self.last_fpregs.xmm_space[base + 2].to_le_bytes());
+            bytes[12..16].copy_from_slice(&self.last_fpregs.xmm_space[base + 3].to_le_bytes());
+            *slot = u128::from_le_bytes(bytes);
+        }
+        (regs, self.last_fpregs.mxcsr)
+    }
+
+    pub fn write_xmm(&mut self, idx: usize, val: u128) -> Result<(), String> {
+        if idx >= 16 {
+            return Err(format!("invalid xmm index: {}", idx));
+        }
+        let bytes = val.to_le_bytes();
+        let base = idx * 4;
+        self.last_fpregs.xmm_space[base] = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+        self.last_fpregs.xmm_space[base + 1] = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        self.last_fpregs.xmm_space[base + 2] = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        self.last_fpregs.xmm_space[base + 3] =
+            u32::from_le_bytes(bytes[12..16].try_into().unwrap());
+        self.apply_fpregs()
+    }
+
+    pub fn write_mxcsr(&mut self, val: u32) -> Result<(), String> {
+        self.last_fpregs.mxcsr = val;
+        self.apply_fpregs()
+    }
+
     fn refresh_regs(&mut self) -> Result<(), String> {
         let mut iov = libc::iovec {
             iov_base: (&raw mut self.last_regs).cast(),
@@ -666,6 +702,40 @@ impl NativeUnix64 {
         if rc < 0 {
             return Err(format!(
                 "PTRACE_GETREGSET failed: {}",
+                IoError::last_os_error()
+            ));
+        }
+        let mut fp_iov = libc::iovec {
+            iov_base: (&raw mut self.last_fpregs).cast(),
+            iov_len: size_of::<libc::user_fpregs_struct>(),
+        };
+        unsafe {
+            let _ = libc::ptrace(
+                libc::PTRACE_GETREGSET,
+                self.child_pid,
+                NT_PRFPREG as *mut c_void,
+                (&raw mut fp_iov).cast::<c_void>(),
+            );
+        }
+        Ok(())
+    }
+
+    fn apply_fpregs(&mut self) -> Result<(), String> {
+        let mut fp_iov = libc::iovec {
+            iov_base: (&raw mut self.last_fpregs).cast(),
+            iov_len: size_of::<libc::user_fpregs_struct>(),
+        };
+        let rc = unsafe {
+            libc::ptrace(
+                libc::PTRACE_SETREGSET,
+                self.child_pid,
+                NT_PRFPREG as *mut c_void,
+                (&raw mut fp_iov).cast::<c_void>(),
+            )
+        };
+        if rc < 0 {
+            return Err(format!(
+                "PTRACE_SETREGSET(NT_PRFPREG) failed: {}",
                 IoError::last_os_error()
             ));
         }

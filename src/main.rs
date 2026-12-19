@@ -196,6 +196,10 @@ fn handle_plain_top_level_line(
         return false;
     }
 
+    if trimmed == ":xmm" {
+        m.print_xmm();
+        return false;
+    }
     if trimmed == ":undo" {
         match m.undo() {
             Ok(left) => {
@@ -281,19 +285,24 @@ fn handle_plain_top_level_line(
         && (rest.is_empty() || rest.starts_with(char::is_whitespace))
     {
         match parse_reg_assignment(rest) {
-            Ok((name, val_str)) => match m.resolve_expr_u64(&val_str) {
-                Ok(val) => {
-                    m.push_undo_snapshot();
-                    match m.reg_write_by_name(&name, val) {
-                        Ok(()) => {
-                            println!("[reg] {} = 0x{:x} ({})", name, val, val);
+            Ok((name, val_str)) => {
+                m.push_undo_snapshot();
+                match m.write_reg_from_str(&name, &val_str) {
+                    Ok(summary) => {
+                        println!("[reg] {}", summary);
+                        let lower = name.trim().to_ascii_lowercase();
+                        if lower.starts_with("xmm") || lower == "mxcsr" {
+                            m.print_xmm();
+                        } else {
                             m.print_register();
                         }
-                        Err(e) => println!("reg error: {:?}", e),
+                    }
+                    Err(err) => {
+                        let _ = m.undo();
+                        println!("reg error: {}", err);
                     }
                 }
-                Err(err) => println!("{}", err),
-            },
+            }
             Err(err) => println!("{}", err),
         }
         return false;
