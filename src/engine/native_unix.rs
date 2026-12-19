@@ -517,10 +517,15 @@ impl NativeUnix64 {
                     }
                     return super::machine::ExecPoll::Finished(Ok(()));
                 }
-                return super::machine::ExecPoll::Finished(Err(format!(
-                    "signal {} at 0x{:016x}",
-                    sig, self.last_regs.rip
-                )));
+                let msg = if sig == libc::SIGILL {
+                    format!(
+                        "illegal instruction (SIGILL) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
+                        self.last_regs.rip
+                    )
+                } else {
+                    format!("signal {} at 0x{:016x}", sig, self.last_regs.rip)
+                };
+                return super::machine::ExecPoll::Finished(Err(msg));
             }
 
             if libc::WIFEXITED(status) {

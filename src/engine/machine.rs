@@ -1,4 +1,4 @@
-use iced_x86::{Decoder, DecoderOptions, Formatter, IntelFormatter};
+use iced_x86::{Decoder, DecoderOptions, EncodingKind, Formatter, IntelFormatter, OpKind};
 use keystone::{AsmResult, Error};
 use nu_ansi_term::Color::{Blue, Purple, Yellow};
 use std::collections::HashMap;
@@ -100,6 +100,41 @@ pub struct XmmSnapshot {
     pub regs: Vec<XmmEntry>,
     pub mxcsr: u32,
     pub mxcsr_changed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostSimdSupport {
+    pub avx: bool,
+    pub avx512: bool,
+}
+
+impl HostSimdSupport {
+    pub fn detect() -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            Self {
+                avx: std::is_x86_feature_detected!("avx"),
+                avx512: std::is_x86_feature_detected!("avx512f"),
+            }
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+        {
+            Self {
+                avx: false,
+                avx512: false,
+            }
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        if self.avx512 {
+            "AVX-512"
+        } else if self.avx {
+            "AVX"
+        } else {
+            "SSE2"
+        }
+    }
 }
 
 const XMM_NAMES: [&str; 16] = [
@@ -934,6 +969,32 @@ impl<'a> Machine<'a> {
                 .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
             return Ok(format!("{} = 0x{:032x}", lower, val));
         }
+        if lower.starts_with("ymm") || lower.starts_with("zmm") {
+            let is_zmm = lower.starts_with("zmm");
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            if self.backend() == Backend::Native {
+                let simd = HostSimdSupport::detect();
+                if is_zmm && !simd.avx512 {
+                    return Err(format!(
+                        "register '{}' requires x86-64-v4 / AVX-512, which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate",
+                        lower
+                    ));
+                }
+                if !is_zmm && !simd.avx {
+                    return Err(format!(
+                        "register '{}' requires x86-64-v3 / AVX, which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate",
+                        lower
+                    ));
+                }
+            }
+            return Err(format!(
+                "register '{}' inspection/write (CONTEXT_XSTATE / NT_X86_XSTATE) is not implemented yet; only xmm0-xmm15 and mxcsr are currently supported",
+                lower
+            ));
+        }
         if lower == "mxcsr" {
             let val = self.resolve_expr_u64(value_str)? as u32;
             self.write_mxcsr(val)
@@ -944,6 +1005,38 @@ impl<'a> Machine<'a> {
         self.reg_write_by_name(&lower, val)
             .map_err(|e| format!("failed to write {}: {:?}", lower, e))?;
         Ok(format!("{} = 0x{:016x}", lower, val))
+    }
+
+    pub fn unsupported_simd_command_message(&self, cmd: &str) -> Option<String> {
+        let lower = cmd.to_ascii_lowercase();
+        if lower != ":ymm" && lower != ":zmm" {
+            return None;
+        }
+        let is_zmm = lower == ":zmm";
+        #[cfg(any(
+            all(windows, target_arch = "x86_64"),
+            all(target_os = "linux", target_arch = "x86_64")
+        ))]
+        if self.backend() == Backend::Native {
+            let simd = HostSimdSupport::detect();
+            if is_zmm && !simd.avx512 {
+                return Some(
+                    "':zmm' requires x86-64-v4 / AVX-512, which is not supported by this host CPU/OS in native backend; use ':xmm' or --backend unicorn"
+                        .to_string(),
+                );
+            }
+            if !is_zmm && !simd.avx {
+                return Some(
+                    "':ymm' requires x86-64-v3 / AVX, which is not supported by this host CPU/OS in native backend; use ':xmm' or --backend unicorn"
+                        .to_string(),
+                );
+            }
+        }
+        let reg_kind = if is_zmm { "ZMM" } else { "YMM" };
+        Some(format!(
+            "'{}' is not supported yet ({} requires CONTEXT_XSTATE / NT_X86_XSTATE); use ':xmm' for xmm0-xmm15 + mxcsr",
+            lower, reg_kind
+        ))
     }
 
     pub fn completion_candidates(&self) -> Vec<String> {
@@ -1028,15 +1121,20 @@ impl<'a> Machine<'a> {
             if let Some(teb) = native.teb_address() {
                 s.push_str(&format!(" | TEB(gs)=0x{:x}", teb));
             }
-            s.push_str(&format!(" | {} APIs", native.exports().len()));
+            s.push_str(&format!(
+                " | SIMD: {} | {} APIs",
+                HostSimdSupport::detect().label(),
+                native.exports().len()
+            ));
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let ExecutionEngine::Native(native) = &self.engine {
             s.push_str(&format!(
-                " (PID {}) | code=0x{:x} | fs_base=0x{:x}",
+                " (PID {}) | code=0x{:x} | fs_base=0x{:x} | SIMD: {}",
                 native.pid(),
                 native.code_base(),
-                native.fs_base()
+                native.fs_base(),
+                HostSimdSupport::detect().label()
             ));
         }
         s
@@ -1238,17 +1336,19 @@ impl<'a> Machine<'a> {
             }
             println!();
             println!(
-                "exported Win32 APIs: {} (type ':exports' to list)",
+                "SIMD: {} | exported Win32 APIs: {} (type ':exports' to list)",
+                HostSimdSupport::detect().label(),
                 native.exports().len()
             );
         }
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if let ExecutionEngine::Native(native) = &self.engine {
             println!(
-                "child pid: {} code_base: 0x{:016x} fs_base: 0x{:016x}",
+                "child pid: {} code_base: 0x{:016x} fs_base: 0x{:016x} SIMD: {}",
                 native.pid(),
                 native.code_base(),
-                native.fs_base()
+                native.fs_base(),
+                HostSimdSupport::detect().label()
             );
         }
     }
@@ -1315,6 +1415,9 @@ impl<'a> Machine<'a> {
     }
 
     pub fn asm(&self, str: String, address: u64) -> Result<AsmResult, Error> {
+        if has_leading_colon_statement(&str) {
+            return Err(Error::ASM_INVALIDOPERAND);
+        }
         let local_labels = collect_defined_labels(&str);
         let resolved_statics = self
             .statics
@@ -1332,6 +1435,12 @@ impl<'a> Machine<'a> {
 
     /// Assemble with Keystone, reject silent 0-byte failures, and round-trip decode via `iced-x86`.
     pub fn asm_verified(&self, src: &str, address: u64) -> Result<VerifiedAsm, String> {
+        if has_leading_colon_statement(src) {
+            return Err(
+                "invalid syntax: statement cannot start with ':' (if this is a REPL command, check spelling)"
+                    .to_string(),
+            );
+        }
         let encoded = self
             .asm(src.to_string(), address)
             .map_err(|e| format!("{:?}", e))?;
@@ -1366,6 +1475,13 @@ impl<'a> Machine<'a> {
                     "round-trip decode failed at +0x{:x} (bytes: {})",
                     decoded_len, hex
                 ));
+            }
+            #[cfg(any(
+                all(windows, target_arch = "x86_64"),
+                all(target_os = "linux", target_arch = "x86_64")
+            ))]
+            if self.backend() == Backend::Native {
+                check_native_simd_support(&instr, HostSimdSupport::detect())?;
             }
             decoded_len += instr.len();
             let mut text = String::new();
@@ -1935,6 +2051,43 @@ fn normalize_mnemonic(m: &str) -> &str {
         "loopnz" => "loopne",
         other => other,
     }
+}
+
+fn has_leading_colon_statement(src: &str) -> bool {
+    src.split(['\n', ';'])
+        .any(|stmt| stmt.trim_start().starts_with(':'))
+}
+
+fn check_native_simd_support(
+    instr: &iced_x86::Instruction,
+    simd: HostSimdSupport,
+) -> Result<(), String> {
+    let mut uses_zmm_or_evex = instr.encoding() == EncodingKind::EVEX;
+    let mut uses_ymm_or_vex = instr.encoding() == EncodingKind::VEX;
+    for i in 0..instr.op_count() {
+        if instr.op_kind(i) == OpKind::Register {
+            let reg = instr.op_register(i);
+            if reg.is_zmm() || reg.is_k() {
+                uses_zmm_or_evex = true;
+            }
+            if reg.is_ymm() {
+                uses_ymm_or_vex = true;
+            }
+        }
+    }
+    if uses_zmm_or_evex && !simd.avx512 {
+        return Err(
+            "instruction requires AVX-512/ZMM (x86-64-v4), which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate"
+                .to_string(),
+        );
+    }
+    if uses_ymm_or_vex && !simd.avx {
+        return Err(
+            "instruction requires AVX/YMM (x86-64-v3), which is not supported by this host CPU/OS in native backend; use --backend unicorn to emulate"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 fn mnemonics_match(input: &str, decoded: &str) -> bool {
@@ -2611,5 +2764,65 @@ mod tests {
         let undone = m.capture_xmm();
         assert_eq!(undone.regs[0].value, 0);
         assert_eq!(undone.regs[2].value, 0);
+    }
+
+    #[test]
+    fn test_leading_colon_does_not_hang_keystone() {
+        let m = Machine::new_from_arch("x64").expect("init x64");
+        assert!(m.asm(":ymm".to_string(), m.code_address()).is_err());
+        assert!(m.asm_verified(":ymm", m.code_address()).is_err());
+        assert!(m.asm_verified("nop; :bad", m.code_address()).is_err());
+    }
+
+    #[test]
+    fn test_native_simd_capability_guard() {
+        let m = Machine::new_from_arch("x64").expect("init x64");
+        let sse_bytes = m
+            .asm("addps xmm0, xmm1".to_string(), 0)
+            .expect("assemble sse")
+            .bytes;
+        let avx_bytes = m
+            .asm("vaddps ymm0, ymm1, ymm2".to_string(), 0)
+            .expect("assemble avx")
+            .bytes;
+        let avx512_bytes = m
+            .asm("vaddps zmm0, zmm1, zmm2".to_string(), 0)
+            .expect("assemble avx512")
+            .bytes;
+
+        let decode_one = |bytes: &[u8]| {
+            let mut dec = Decoder::with_ip(64, bytes, 0, DecoderOptions::NONE);
+            let instr = dec.decode();
+            assert!(!instr.is_invalid());
+            instr
+        };
+        let sse_instr = decode_one(&sse_bytes);
+        let avx_instr = decode_one(&avx_bytes);
+        let avx512_instr = decode_one(&avx512_bytes);
+
+        let v2 = HostSimdSupport {
+            avx: false,
+            avx512: false,
+        };
+        let v3 = HostSimdSupport {
+            avx: true,
+            avx512: false,
+        };
+        let v4 = HostSimdSupport {
+            avx: true,
+            avx512: true,
+        };
+
+        assert!(check_native_simd_support(&sse_instr, v2).is_ok());
+        assert!(check_native_simd_support(&avx_instr, v2).is_err());
+        assert!(check_native_simd_support(&avx512_instr, v2).is_err());
+
+        assert!(check_native_simd_support(&sse_instr, v3).is_ok());
+        assert!(check_native_simd_support(&avx_instr, v3).is_ok());
+        assert!(check_native_simd_support(&avx512_instr, v3).is_err());
+
+        assert!(check_native_simd_support(&sse_instr, v4).is_ok());
+        assert!(check_native_simd_support(&avx_instr, v4).is_ok());
+        assert!(check_native_simd_support(&avx512_instr, v4).is_ok());
     }
 }

@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED, ERROR_BROKEN_PIPE, ERROR_IO_PENDING,
-    EXCEPTION_BREAKPOINT, GENERIC_WRITE, GetLastError, HANDLE, HANDLE_FLAG_INHERIT,
-    INVALID_HANDLE_VALUE, SetHandleInformation,
+    EXCEPTION_BREAKPOINT, EXCEPTION_ILLEGAL_INSTRUCTION, GENERIC_WRITE, GetLastError, HANDLE,
+    HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
@@ -1492,11 +1492,19 @@ fn debugger_thread_main(
                                         exited: None,
                                     };
                                 }
-                                break ExecCompletion {
-                                    result: Err(format!(
+                                let msg = if exc_code == EXCEPTION_ILLEGAL_INSTRUCTION {
+                                    format!(
+                                        "illegal instruction (#UD / 0x{:08x}) at 0x{:016x} — host CPU/OS may not support this ISA extension (AVX/YMM requires x86-64-v3, AVX-512/ZMM requires x86-64-v4)",
+                                        exc_code as u32, exc_addr
+                                    )
+                                } else {
+                                    format!(
                                         "exception 0x{:08x} at 0x{:016x}",
                                         exc_code as u32, exc_addr
-                                    )),
+                                    )
+                                };
+                                break ExecCompletion {
+                                    result: Err(msg),
                                     ctx: fresh,
                                     exited: None,
                                 };

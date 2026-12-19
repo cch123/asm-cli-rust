@@ -783,6 +783,24 @@ impl TuiApp {
             return;
         }
 
+        if trimmed.starts_with(':') {
+            let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
+            let msg = machine
+                .unsupported_simd_command_message(cmd)
+                .unwrap_or_else(|| {
+                    format!(
+                        "unknown command '{}' (available: :xmm, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :clear, :q)",
+                        cmd
+                    )
+                });
+            self.push_log(LogKind::Error, msg);
+            if let Some(indent) = section_next_indent {
+                self.input = " ".repeat(indent);
+                self.cursor = self.input.len();
+            }
+            return;
+        }
+
         // Start strict Python-style indented block when a `.text` line ends with `:` or `\`.
         if machine.statics.active_section() == SectionKind::Text && starts_multiline_block(trimmed)
         {

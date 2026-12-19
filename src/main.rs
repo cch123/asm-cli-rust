@@ -410,6 +410,17 @@ fn handle_plain_top_level_line(
     if matches!(trimmed, ":q" | ":quit" | ":exit") {
         return true;
     }
+    if trimmed.starts_with(':') {
+        let cmd = trimmed.split_whitespace().next().unwrap_or(trimmed);
+        let msg = m.unsupported_simd_command_message(cmd).unwrap_or_else(|| {
+            format!(
+                "unknown command '{}' (available: :xmm, :mem, :dis, :reg, :undo, :reset, :save, :load, :stdin, :statics, :exports, :q)",
+                cmd
+            )
+        });
+        println!("{}", msg);
+        return false;
+    }
 
     if m.statics.active_section() == SectionKind::Text && starts_multiline_block(trimmed) {
         let (block, _) = PendingBlock::start(line);
