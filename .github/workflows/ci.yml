@@ -1,0 +1,116 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_GENERATOR: Ninja
+
+jobs:
+  windows-x64:
+    name: Windows x64 (MSVC)
+    runs-on: windows-latest
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+            choco install ninja -y --no-progress
+          }
+          cmake --version
+          ninja --version
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets
+
+      - name: Run unit and integration tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Smoke test examples (x64 native & x32 unicorn)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $out1 = (Get-Content examples\hello_world_win64.asm | .\target\release\asm-cli-rust.exe) -join "`n"
+          if ($out1 -notmatch "Hello, world!") { throw "hello_world_win64.asm failed" }
+
+          $out2 = (Get-Content examples\read_input_win64.asm | .\target\release\asm-cli-rust.exe) -join "`n"
+          if ($out2 -notmatch "Halo dari stdin!") { throw "read_input_win64.asm failed" }
+
+          $out3 = (Get-Content examples\loop_and_func.asm | .\target\release\asm-cli-rust.exe) -join "`n"
+          if ($out3 -notmatch "0x0000000000000063") { throw "loop_and_func.asm failed" }
+
+          $out4 = (Get-Content examples\x32_unicorn.asm | .\target\release\asm-cli-rust.exe --arch x32) -join "`n"
+          if ($out4 -notmatch "0x0000002b") { throw "x32_unicorn.asm failed" }
+
+  linux-x64:
+    name: Linux x64 (GCC/Clang)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build clang libclang-dev pkg-config python3
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets
+
+      - name: Run unit and integration tests
+        run: cargo test
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Smoke test examples (x64 native & x32 unicorn)
+        run: |
+          set -euo pipefail
+          cat examples/hello_world_linux64.asm | ./target/release/asm-cli-rust | grep -q "Hello, Linux!"
+          cat examples/loop_and_func.asm | ./target/release/asm-cli-rust | grep -q "0x0000000000000063"
+          cat examples/x32_unicorn.asm | ./target/release/asm-cli-rust --arch x32 | grep -q "0x0000002b"
